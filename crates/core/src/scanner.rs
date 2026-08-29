@@ -1,0 +1,513 @@
+//! Turning a directory tree into index entries.
+//!
+//! The walk itself is pluggable: this takes an iterator of [`ScanEntry`] and a
+//! hashing closure, so the decision logic — rehash or skip, commit or continue,
+//! and what counts as an error — is testable without touching a real
+//! filesystem. [`crate::walk`] supplies the real one.
+//!
+//! Three things here come straight out of Phase 0.
+//!
+//! **Never rehash without evidence.** Reading a cold small file costs ~190 µs
+//! against ~0.9 µs to stat it (§3). The size/mtime/file-id tuple is trusted, and
+//! a periodic full rehash is deliberately not done — that stop-the-world rescan
+//! is most of why the tool this replaces feels like it is always busy.
+//!
+//! **`NotFound` is routine.** Around 0.25% of what a walk lists is gone before
+//! the hasher opens it, and that was with one background writer rather than a
+//! user (§3). Treating it as an error means hundreds of spurious failures per
+//! pass on any live folder; worse, an implementer who then adds a retry has
+//! built a loop that fights the user. Drop the entry — the change feed will
+//! deliver the deletion.
+//!
+//! **Deletions are found by generation, not by diffing.** See
+//! [`crate::index::Index::sweep_stale`].
+
+use crate::index::{FileId, FileMeta, FolderId, Hash, Index, Ingest, Result};
+use crate::net::PeerId;
+use crate::versions::VersionVector;
+
+/// One file, as the walk found it. Contents are not read at this point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanEntry {
+    /// Relative to the folder root, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    /// Inode on Unix. **Zero on Windows**, where the walk cannot get a file
+    /// reference number without opening a handle per file — ~100 µs each, or
+    /// 200 seconds across the corpus. There it arrives from the USN journal
+    /// instead, which carries it natively. [`FileMeta::looks_unchanged`]
+    /// tolerates a zero on either side.
+    pub file_id: FileId,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStats {
+    pub seen: u64,
+    /// Stat matched the index; contents were not read.
+    pub unchanged: u64,
+    /// Contents were read and hashed.
+    pub hashed: u64,
+    /// Listed by the walk, gone before it could be opened. Routine.
+    pub vanished: u64,
+    /// Anything else the hasher reported.
+    pub errors: u64,
+    /// Tombstoned by the sweep because no scan of this generation saw them.
+    pub deleted: u64,
+    /// Hashed, and found to differ from content the index already held — a real
+    /// local edit, and the only thing that bumps a version vector. Always at
+    /// most [`ScanStats::hashed`]; the gap is files that were touched without
+    /// changing, and files seen for the first time.
+    pub edited: u64,
+    pub bytes_hashed: u64,
+}
+
+impl ScanStats {
+    /// Share of listed files that disappeared mid-scan. Phase 0 saw 0.23–0.27%
+    /// against a background writer; a much larger number means something is
+    /// deleting in bulk, not that the scanner is broken.
+    pub fn vanished_ratio(&self) -> f64 {
+        if self.seen == 0 {
+            0.0
+        } else {
+            self.vanished as f64 / self.seen as f64
+        }
+    }
+}
+
+/// One chunk of entries, with what the index already knew about them and which
+/// of them therefore need reading.
+struct Prepared {
+    entries: Vec<ScanEntry>,
+    priors: Vec<Option<FileMeta>>,
+    /// Histories, one per entry, read alongside the metas so the write side does
+    /// not need a second pass over the index.
+    histories: Vec<VersionVector>,
+    needs: Vec<usize>,
+}
+
+/// Hashes everything a chunk decided it needed, across every core.
+///
+/// Returns one slot per entry: `None` where the index was trusted and the file
+/// was never opened.
+fn hash_chunk<H>(p: &Prepared, hash: &H) -> Vec<Option<std::io::Result<Hash>>>
+where
+    H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+{
+    use rayon::prelude::*;
+    let done: Vec<(usize, std::io::Result<Hash>)> = p
+        .needs
+        .par_iter()
+        .map(|&i| (i, hash(&p.entries[i])))
+        .collect();
+    let mut out: Vec<Option<std::io::Result<Hash>>> = (0..p.entries.len()).map(|_| None).collect();
+    for (i, r) in done {
+        out[i] = Some(r);
+    }
+    out
+}
+
+/// Drives chunks through decide → hash → write, overlapping the index work of
+/// neighbouring chunks with the hashing of the current one.
+fn run_pipeline<I, H>(side: &mut IndexSide<'_>, mut it: I, hash: &H, chunk: usize) -> Result<()>
+where
+    I: Iterator<Item = ScanEntry> + Send,
+    H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+{
+    let mut cur = side.prepare(&mut it, chunk)?;
+    // Hashed, not yet written. Held back one iteration so its write can overlap
+    // the next chunk's hashing.
+    let mut ready: Option<(Prepared, Vec<Option<std::io::Result<Hash>>>)> = None;
+
+    while let Some(c) = cur.take() {
+        let (hashes, next) = rayon::join(
+            || hash_chunk(&c, hash),
+            || -> Result<Option<Prepared>> {
+                if let Some((p, r)) = ready.take() {
+                    side.write(&p, r)?;
+                }
+                side.prepare(&mut it, chunk)
+            },
+        );
+        cur = next?;
+        ready = Some((c, hashes));
+    }
+    if let Some((p, r)) = ready.take() {
+        side.write(&p, r)?;
+    }
+    Ok(())
+}
+
+/// Everything that touches the index. Kept together so it can be handed to one
+/// half of a [`rayon::join`] while the other half hashes.
+struct IndexSide<'a> {
+    index: &'a Index,
+    device: PeerId,
+    /// An `Option` so a full batch can be committed and released *before* the
+    /// next one is opened. redb allows a single writer, so `begin_write` blocks
+    /// until the outstanding transaction ends — opening the next one first
+    /// deadlocks against a transaction only this thread can close.
+    ing: Option<Ingest>,
+    folder: FolderId,
+    generation: u64,
+    batch: usize,
+    staged: usize,
+    st: ScanStats,
+}
+
+impl IndexSide<'_> {
+    fn ing(&self) -> &Ingest {
+        self.ing
+            .as_ref()
+            .expect("ingest is open for the whole scan")
+    }
+
+    fn ing_mut(&mut self) -> &mut Ingest {
+        self.ing
+            .as_mut()
+            .expect("ingest is open for the whole scan")
+    }
+
+    /// Commits the current batch and starts the next. Order matters — see the
+    /// note on the field.
+    fn roll(&mut self) -> Result<()> {
+        if let Some(full) = self.ing.take() {
+            full.commit()?;
+        }
+        self.ing = Some(self.index.ingest()?);
+        self.staged = 0;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if let Some(full) = self.ing.take() {
+            full.commit()?;
+        }
+        Ok(())
+    }
+    /// Pulls the next chunk from the walk and looks each entry up.
+    ///
+    /// The lookups go through the batch's own transaction: [`Index::get`] would
+    /// open a fresh read transaction per file, measured at 22 µs, which is 44
+    /// seconds across a 2M-file corpus.
+    fn prepare<I>(&self, it: &mut I, n: usize) -> Result<Option<Prepared>>
+    where
+        I: Iterator<Item = ScanEntry>,
+    {
+        let mut entries: Vec<ScanEntry> = Vec::with_capacity(n);
+        for e in it.by_ref().take(n) {
+            entries.push(e);
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        let priors = self.ing().get_many(self.folder, &paths)?;
+        let histories = self.ing().get_versions_many(self.folder, &paths)?;
+        drop(paths);
+        let needs: Vec<usize> = (0..entries.len())
+            .filter(|&i| {
+                !priors[i].is_some_and(|m| {
+                    m.looks_unchanged(entries[i].size, entries[i].mtime_ns, entries[i].file_id)
+                })
+            })
+            .collect();
+
+        Ok(Some(Prepared {
+            entries,
+            priors,
+            histories,
+            needs,
+        }))
+    }
+
+    fn write(
+        &mut self,
+        p: &Prepared,
+        mut results: Vec<Option<std::io::Result<Hash>>>,
+    ) -> Result<()> {
+        self.st.seen += p.entries.len() as u64;
+        // Collected and written through one set of table handles — see
+        // Ingest::put_many.
+        let mut batch: Vec<(&str, FileMeta)> = Vec::with_capacity(p.entries.len());
+        let mut histories: Vec<(&str, VersionVector)> = Vec::new();
+
+        for (i, e) in p.entries.iter().enumerate() {
+            let (content_hash, version) = match results[i].take() {
+                // Stat matched; contents were never read.
+                None => {
+                    self.st.unchanged += 1;
+                    let m = p.priors[i].expect("unchanged implies a prior entry");
+                    (m.content_hash, m.version)
+                }
+                Some(Ok(h)) => {
+                    self.st.hashed += 1;
+                    self.st.bytes_hashed += e.size;
+
+                    // Two rules, and the second one is not obvious.
+                    //
+                    // The bump keys on the **content**, not the stat tuple. A
+                    // file whose mtime moved but whose bytes did not has not
+                    // been edited, and recording an edit would manufacture a
+                    // conflict out of a touch. It is also what stops a file this
+                    // peer just *received* from looking locally edited.
+                    //
+                    // A file seen for the **first time** is not an edit either,
+                    // and this one cost a test to find. Bumping on first sight
+                    // gives two peers holding the identical file two different
+                    // histories — and reconciliation never notices, because it
+                    // compares content and the content agrees. The histories sit
+                    // there looking concurrent until somebody makes a real edit,
+                    // and that edit is then reported as a conflict with a file
+                    // nobody touched. Nobody knows where a file came from the
+                    // first time it is seen, so the honest history is an empty
+                    // one.
+                    let changed = p.priors[i].is_some_and(|m| m.content_hash != h);
+                    if changed {
+                        self.st.edited += 1;
+                        let mut vv = p.histories[i].clone();
+                        vv.bump(self.device);
+                        histories.push((e.path.as_str(), vv));
+                    }
+                    (h, p.priors[i].map(|m| m.version + 1).unwrap_or(1))
+                }
+                Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Gone between the walk listing it and us opening it. Leave
+                    // it stale so the sweep removes it, and say nothing: the
+                    // change feed reports the deletion.
+                    self.st.vanished += 1;
+                    continue;
+                }
+                Some(Err(_)) => {
+                    self.st.errors += 1;
+                    // Deliberately restamped, not swept: an unreadable file is
+                    // not a deleted one, and dropping the entry would make the
+                    // next scan treat it as new.
+                    if let Some(m) = p.priors[i] {
+                        batch.push((
+                            e.path.as_str(),
+                            FileMeta {
+                                generation: self.generation,
+                                ..m
+                            },
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            batch.push((
+                e.path.as_str(),
+                FileMeta {
+                    size: e.size,
+                    mtime_ns: e.mtime_ns,
+                    file_id: e.file_id,
+                    content_hash,
+                    version,
+                    generation: self.generation,
+                    // A path the walk found is a live file, whatever the index
+                    // used to say. This is what un-deletes a re-created file.
+                    flags: 0,
+                },
+            ));
+        }
+
+        let folder = self.folder;
+        let written = batch.len();
+        self.ing_mut().put_many(folder, &batch)?;
+        self.ing_mut().put_versions_many(folder, &histories)?;
+        self.staged += written;
+
+        if self.staged >= self.batch {
+            self.roll()?;
+        }
+        Ok(())
+    }
+}
+
+pub struct Scanner<'a> {
+    index: &'a Index,
+    folder: FolderId,
+    batch: usize,
+    device: PeerId,
+}
+
+impl<'a> Scanner<'a> {
+    pub fn new(index: &'a Index, folder: FolderId) -> Self {
+        Self {
+            index,
+            folder,
+            batch: crate::index::DEFAULT_INGEST_BATCH,
+            device: PeerId([0u8; 32]),
+        }
+    }
+
+    /// Whose edits these are.
+    ///
+    /// Defaults to the all-zero id, which is honest rather than convenient: a
+    /// folder scanned without one records every edit as coming from the same
+    /// unnamed device, so two peers that both do it cannot tell their edits
+    /// apart and every genuine conflict looks like an ordinary ordering. Any
+    /// scanner that will ever talk to a peer must set this.
+    pub fn device(mut self, id: PeerId) -> Self {
+        self.device = id;
+        self
+    }
+
+    /// Entries per write transaction. Fewer, larger commits are strictly better
+    /// — see [`crate::index::DEFAULT_INGEST_BATCH`].
+    pub fn batch(mut self, n: usize) -> Self {
+        self.batch = n.max(1);
+        self
+    }
+
+    /// Scans, then sweeps whatever this generation did not see.
+    ///
+    /// `hash` is called only for files whose stat tuple moved, and is called
+    /// **in parallel** across a chunk: Phase 0 measured cold hashing at 5 254
+    /// files/sec across sixteen threads, and doing it serially would make the
+    /// scan an order of magnitude slower than the drive allows. It may return
+    /// `NotFound`, which is counted and skipped rather than propagated.
+    ///
+    /// # The pipeline
+    ///
+    /// A chunk passes through three stages — read the index to decide what
+    /// moved, hash what did, write the results back. The first version ran them
+    /// in that order and paid for all three: 3 195 files/sec against Phase 0's
+    /// 5 254 for hashing alone, so the index was costing ~120 µs per file on top
+    /// of the I/O rather than hiding behind it.
+    ///
+    /// So the index stages of the *neighbouring* chunks run alongside the
+    /// hashing of the current one:
+    ///
+    /// ```text
+    ///   hash chunk N        ──────────────────►
+    ///   write chunk N-1, read chunk N+1  ─────►
+    /// ```
+    ///
+    /// Hashing is the long pole on a cold scan, so the index work disappears
+    /// underneath it. On a warm scan almost nothing needs hashing and the index
+    /// side dominates — which is fine, because then there is no I/O to hide
+    /// behind and the work is genuinely all there is.
+    ///
+    /// Moving the index side to a dedicated thread was tried and was **worse**:
+    /// no change to the cold scan (432 s against 428 s) and nearly twice as slow
+    /// warm (148 s against 83 s), where there is no hashing to overlap and the
+    /// per-chunk handoff is pure cost. The theory it was testing — that
+    /// `hash_chunk` saturates the rayon pool and starves `join`'s second closure
+    /// — did not survive the measurement. `join` overlaps well enough; what
+    /// remained was the raw per-file cost of the index operations, which is why
+    /// reads and writes now go through [`crate::index::Ingest::get_many`] and
+    /// [`crate::index::Ingest::put_many`].
+    pub fn scan<I, H>(&self, entries: I, hash: H) -> Result<ScanStats>
+    where
+        I: IntoIterator<Item = ScanEntry>,
+        // The walk is pulled from the index half of the pipeline, which runs on
+        // the other side of a `rayon::join`.
+        I::IntoIter: Send,
+        H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+    {
+        // Large enough to keep every core busy, small enough that two chunks in
+        // flight are not themselves the memory problem the index exists to
+        // avoid.
+        const CHUNK: usize = 1024;
+
+        let generation = self.index.next_generation(self.folder)?;
+        let mut side = self.side(generation)?;
+        run_pipeline(&mut side, entries.into_iter(), &hash, CHUNK)?;
+        side.finish()?;
+
+        let mut st = side.st;
+        st.deleted = self
+            .index
+            .sweep_stale(self.folder, generation, self.device)?;
+        Ok(st)
+    }
+
+    /// Applies a watcher's dirty set without walking the tree.
+    ///
+    /// `present` is the dirty paths that still exist, already stat-ed; `gone` is
+    /// the ones that do not. Splitting it that way keeps the filesystem out of
+    /// here, the same as [`Scanner::scan`].
+    ///
+    /// **No sweep, and no new generation.** Entries are stamped with the
+    /// generation the last full scan used, because bumping it would make every
+    /// file this update did not touch look stale and the next sweep would empty
+    /// the folder.
+    pub fn apply_changes<I, H>(&self, present: I, gone: &[String], hash: H) -> Result<ScanStats>
+    where
+        I: IntoIterator<Item = ScanEntry>,
+        I::IntoIter: Send,
+        H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+    {
+        const CHUNK: usize = 1024;
+
+        // The engine's own directory is not part of the folder, and whoever
+        // calls this does not necessarily know that. A full scan prunes it
+        // before descending (see [`crate::walk::walk`]); this path is *handed*
+        // paths, and a change feed reports every write the daemon itself makes —
+        // into the trash, into partials, into the conflict quarantine.
+        //
+        // Filtered here rather than in the caller because there is no caller for
+        // whom the answer differs, and the one that forgot produced 1 446 such
+        // entries on a live folder: the quarantine copies among them synced to
+        // the peer and landed in its quarantine, which is the exact outcome
+        // keeping conflicts outside the folder exists to prevent.
+        let gone: Vec<String> = gone
+            .iter()
+            .filter(|p| !crate::walk::is_control_path(p))
+            .cloned()
+            .collect();
+        let gone = &gone[..];
+
+        let generation = self.index.current_generation(self.folder)?;
+        let mut side = self.side(generation)?;
+
+        // A tombstone rather than a removal, for the same reason the sweep
+        // writes one: a removed row makes this peer look like one that never had
+        // the file, and the deletion would never reach anybody.
+        let now = crate::index::now_ns();
+        for path in gone {
+            let folder = self.folder;
+            let device = self.device;
+            // What the deletion removed, from the index: the disk cannot be
+            // asked, the file being gone is the whole event.
+            let Some(prior) = side.ing().get(folder, path)? else {
+                continue; // never indexed: not a deletion, feed noise
+            };
+            if prior.is_deleted() {
+                continue; // already a tombstone; re-stamping would bump forever
+            }
+            let mut vv = side.ing().get_version(folder, path)?;
+            vv.bump(device);
+            side.ing_mut()
+                .tombstone(folder, path, now, generation, prior.content_hash, &vv)?;
+            side.st.deleted += 1;
+        }
+
+        run_pipeline(
+            &mut side,
+            present
+                .into_iter()
+                .filter(|e| !crate::walk::is_control_path(&e.path)),
+            &hash,
+            CHUNK,
+        )?;
+        side.finish()?;
+        Ok(side.st)
+    }
+
+    fn side(&self, generation: u64) -> Result<IndexSide<'_>> {
+        Ok(IndexSide {
+            index: self.index,
+            device: self.device,
+            ing: Some(self.index.ingest()?),
+            folder: self.folder,
+            generation,
+            batch: self.batch,
+            staged: 0,
+            st: ScanStats::default(),
+        })
+    }
+}

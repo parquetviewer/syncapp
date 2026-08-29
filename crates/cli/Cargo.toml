@@ -1,0 +1,19 @@
+[package]
+name = "syncapp-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One-way local sync, on the Phase 1 engine"
+
+[[bin]]
+name = "syncapp"
+path = "src/main.rs"
+
+[dependencies]
+syncapp-core = { path = "../core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# The panel's /status.json. Building JSON by string concatenation breaks on the
+# first path with a quote in it, so this earns its place.
+serde_json = "1"

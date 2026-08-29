@@ -1,0 +1,269 @@
+//! Warm start: learning what changed without walking the tree.
+//!
+//! Phase 0's headline result was that both platforms can do this — the Windows
+//! USN journal replays changes since a saved position unprivileged (§1), and
+//! macOS FSEvents replays them from a saved event id (§2). A restarted daemon
+//! reads a delta in under a millisecond instead of spending seven minutes
+//! rescanning.
+//!
+//! # What a change feed can and cannot tell you
+//!
+//! Neither feed is self-describing, and the shape of this API follows from
+//! that rather than from taste.
+//!
+//! * **macOS flags are a union over a path's lifetime, not a description of
+//!   what just happened.** A file created before the mark still reports
+//!   `Created`; one that exists reports `Removed|Renamed`. Events arrive sorted
+//!   by path, not by time.
+//! * **The unprivileged Windows journal omits filenames entirely.** It carries
+//!   file reference numbers, and a deletion cannot be resolved back to a path
+//!   through the filesystem because the file is gone.
+//! * **Renames appear as two unrelated events on macOS**, rejoinable only by
+//!   inode.
+//!
+//! So a poll returns a *dirty set*: paths that might have changed, plus ids
+//! whose paths are no longer knowable. Deciding what actually happened is the
+//! scanner's job — `stat` the path and compare against the index — and it is
+//! the only way that is correct on either platform.
+
+use std::collections::{BTreeSet, HashSet};
+
+use crate::index::FileId;
+
+pub mod mem;
+
+#[cfg(windows)]
+pub mod usn;
+
+#[cfg(target_os = "macos")]
+pub mod fsevents;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("watcher: {0}")]
+    Platform(String),
+    #[error("watcher: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("watcher: index: {0}")]
+    Index(#[from] crate::index::Error),
+}
+
+/// What a poll found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Changes {
+    /// Paths, relative to the watched root, that may have changed. Candidates,
+    /// not conclusions.
+    pub paths: BTreeSet<String>,
+    /// Changes known only by file id. On macOS a deletion arrives this way and
+    /// the path comes from the index's `byid` table, because the file no longer
+    /// exists to be asked.
+    pub ids: BTreeSet<FileId>,
+    /// Directories that lost something, when *what* they lost is unknowable.
+    ///
+    /// This is the Windows deletion path. The journal reports a bare file
+    /// reference number and the file is gone, so it cannot be opened — but the
+    /// record also carries the **parent** reference number, and the directory
+    /// usually still exists. Re-listing it and comparing against the index is
+    /// what identifies the missing file.
+    ///
+    /// Only direct children matter; a nested directory produces its own records.
+    pub dirs: BTreeSet<String>,
+    /// The feed lost track and the whole watched root has to be rescanned.
+    ///
+    /// On Windows this means the journal wrapped or was recreated. On macOS it
+    /// means `MustScanSubDirs` — which Phase 0 measured as naming the *watch
+    /// root* rather than a subtree (§2), so there is no cheaper recovery than a
+    /// full pass, and watch roots are kept narrow precisely to bound it.
+    pub needs_rescan: bool,
+    /// Raw records read before deduplication. Diagnostic only: Phase 0 saw ~3
+    /// per file change, and 604 records collapsing to 201 ids is normal.
+    pub records: u64,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        !self.needs_rescan && self.paths.is_empty() && self.ids.is_empty() && self.dirs.is_empty()
+    }
+
+    /// Distinct things to look at.
+    pub fn len(&self) -> usize {
+        self.paths.len() + self.ids.len() + self.dirs.len()
+    }
+
+    /// Marks the whole root dirty and drops the detail, which is now noise.
+    pub fn require_rescan(&mut self) {
+        self.needs_rescan = true;
+        self.paths.clear();
+        self.ids.clear();
+        self.dirs.clear();
+    }
+
+    pub fn merge(&mut self, other: Changes) {
+        self.records += other.records;
+        if other.needs_rescan {
+            self.require_rescan();
+            return;
+        }
+        if self.needs_rescan {
+            return;
+        }
+        self.paths.extend(other.paths);
+        self.ids.extend(other.ids);
+        self.dirs.extend(other.dirs);
+    }
+
+    /// Works out what the dirty directories lost.
+    ///
+    /// `list` returns the direct children a directory has now; anything the
+    /// index still holds for that directory and that is not in the listing has
+    /// been deleted. Returns those paths, ready for
+    /// [`crate::scanner::Scanner::apply_changes`].
+    pub fn deletions_in_dirs<F>(
+        &self,
+        index: &crate::index::Index,
+        folder: crate::index::FolderId,
+        mut list: F,
+    ) -> crate::index::Result<Vec<String>>
+    where
+        F: FnMut(&str) -> std::io::Result<Vec<String>>,
+    {
+        let mut gone = Vec::new();
+        for dir in &self.dirs {
+            // A directory that no longer exists takes everything under it, and
+            // the prefix scan below already covers that case.
+            let present: HashSet<String> = list(dir).unwrap_or_default().into_iter().collect();
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            for (path, _) in index.scan_prefix(folder, &prefix)? {
+                // Only direct children: a nested directory reports its own.
+                let rest = &path[prefix.len()..];
+                if rest.contains('/') {
+                    continue;
+                }
+                if !present.contains(&path) {
+                    gone.push(path);
+                }
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Turns ids into paths using the index, leaving unresolvable ones behind.
+    ///
+    /// An id the index has never seen is genuinely unknowable: a file that was
+    /// created and deleted between two polls, which by definition needs no
+    /// action. That is the only case, and dropping it is correct rather than
+    /// merely convenient.
+    pub fn resolve_ids(
+        &mut self,
+        index: &crate::index::Index,
+        folder: crate::index::FolderId,
+    ) -> crate::index::Result<usize> {
+        let mut unresolved = 0usize;
+        let ids: Vec<FileId> = self.ids.iter().copied().collect();
+        for id in ids {
+            match index.path_of(folder, id)? {
+                Some(p) => {
+                    self.paths.insert(p);
+                    self.ids.remove(&id);
+                }
+                None => unresolved += 1,
+            }
+        }
+        Ok(unresolved)
+    }
+}
+
+/// A saved position in the change feed, persisted alongside the index.
+///
+/// Opaque on purpose: a USN plus a journal id on Windows, an event id on macOS.
+/// The only thing a caller does with it is store it and hand it back.
+pub type Position = Vec<u8>;
+
+pub trait Watcher: Send {
+    /// Everything since the last poll, or since the position this was created
+    /// with.
+    fn poll(&mut self) -> Result<Changes>;
+
+    /// The position to persist. Save this **after** the changes it covers have
+    /// been applied to the index, never before — the same ordering rule the
+    /// applier follows, and for the same reason. Losing a position costs a
+    /// rescan; advancing past unapplied changes loses them silently.
+    fn position(&self) -> Position;
+}
+
+/// Deduplicates raw feed records into a dirty set.
+///
+/// Phase 0 measured ~3 journal records per file change — `FILE_CREATE`,
+/// `DATA_EXTEND`, `CLOSE` — so collapsing before doing any work is not an
+/// optimisation but the difference between one stat and three.
+#[derive(Debug, Default)]
+pub struct Collector {
+    paths: BTreeSet<String>,
+    ids: HashSet<FileId>,
+    dirs: BTreeSet<String>,
+    records: u64,
+    rescan: bool,
+}
+
+impl Collector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Counts one raw feed record.
+    ///
+    /// Separate from inserting a path because deduplication happens in between:
+    /// several records collapse to one file, and the raw count is worth keeping
+    /// to see how much collapsing is going on.
+    pub fn bump_records(&mut self) {
+        self.records += 1;
+    }
+
+    pub fn insert_path(&mut self, path: impl Into<String>) {
+        if !self.rescan {
+            self.paths.insert(path.into());
+        }
+    }
+
+    pub fn insert_id(&mut self, id: FileId) {
+        if !self.rescan && id != 0 {
+            self.ids.insert(id);
+        }
+    }
+
+    /// Marks a directory as having lost something unidentifiable.
+    pub fn insert_dir(&mut self, dir: impl Into<String>) {
+        if !self.rescan {
+            self.dirs.insert(dir.into());
+        }
+    }
+
+    /// Counts a record and inserts its path, for feeds that name every event.
+    pub fn record_path(&mut self, path: impl Into<String>) {
+        self.bump_records();
+        self.insert_path(path);
+    }
+
+    pub fn require_rescan(&mut self) {
+        self.rescan = true;
+        self.paths.clear();
+        self.ids.clear();
+        self.dirs.clear();
+    }
+
+    pub fn finish(self) -> Changes {
+        Changes {
+            paths: self.paths,
+            ids: self.ids.into_iter().collect(),
+            dirs: self.dirs,
+            needs_rescan: self.rescan,
+            records: self.records,
+        }
+    }
+}

@@ -1,0 +1,43 @@
+/target
+**/*.rs.bk
+
+# Phase 0 scratch: generated corpora and benchmark output.
+/bench/
+/results/
+.usnstate-*
+.fsestate-*
+
+# Machine-local Claude Code settings (permissions etc.), not shared.
+.claude/settings.local.json
+
+# Source snapshot for moving the crate between machines by hand.
+# Regenerable, and git supersedes it.
+syncapp-src.zip
+
+# Raw session output kept while folding results into PHASE0-FINDINGS.md.
+test*.txt
+/target-panel
+
+# Daemon output from field runs. Machine-local and rewritten on every start,
+# so tracking them meant every acceptance run showed up as a dirty tree and
+# every commit carried someone else's log. What they were worth keeping for —
+# the traces that found the reordering and the stall — is quoted where it
+# belongs, in the commit messages and HANDOFF.md.
+daemon-*.log
+# Same thing under whatever name a field run gives it: `<folder>-<host>.log`
+# and its stderr twin. Named after the folder being synced, so the pattern has
+# to be about the shape rather than the prefix.
+*-win.log
+*-mac.log
+*-trace.log
+
+# Мусор Finder-а, приезжает с мака
+.DS_Store
+
+# Развёртывание на конкретной машине: пути, id устройств, адреса в локальной
+# сети. Полезно там, где написано, и бессмысленно у кого-то ещё — в README
+# описано, из чего такие файлы собираются.
+/autostart.cmd
+/sync-once.cmd
+/find-mac.sh
+/mac-addrs.txt

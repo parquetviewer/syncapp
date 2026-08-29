@@ -1,0 +1,231 @@
+//! The wire format.
+//!
+//! `postcard` is not self-describing, which is the right trade for a protocol
+//! where both ends are the same program — and a trap if a mismatch is ever
+//! decoded rather than refused. Most of what follows is about that trap.
+
+use syncapp_core::index::Hash;
+use syncapp_core::net::{Message, PeerId};
+use syncapp_core::recon::{Batch, Fingerprint, ItemRef, Listing, Msg, Range, RangeClaim};
+use syncapp_core::transfer::{Bundle, BundledFile};
+use syncapp_core::versions::VersionVector;
+use syncapp_core::wire::{Error, Frame, VERSION, decode, encode};
+
+fn hash(n: u8) -> Hash {
+    [n; 32]
+}
+
+fn vv(entries: &[(u8, u64)]) -> VersionVector {
+    let mut v = VersionVector::new();
+    for (device, counter) in entries {
+        v.set(PeerId::synthetic(*device), *counter);
+    }
+    v
+}
+
+fn roundtrip(frame: Frame) {
+    let bytes = encode(&frame).expect("encode");
+    let back = decode(&bytes).expect("decode");
+    assert_eq!(back, frame, "{} did not survive the wire", frame.kind());
+}
+
+#[test]
+fn every_frame_survives_a_round_trip() {
+    roundtrip(Frame::Hello {
+        folder: 7,
+        protocol: VERSION,
+        files: 1_778_489,
+        bytes: 98_573_221_888,
+    });
+    roundtrip(Frame::Done);
+    roundtrip(Frame::Error("something went wrong".into()));
+    roundtrip(Frame::Want {
+        paths: vec!["a/b.txt".into(), "c.bin".into()],
+    });
+    roundtrip(Frame::Bundle(Bundle {
+        files: vec![
+            BundledFile {
+                path: "small.txt".into(),
+                content: Some(b"hello".to_vec()),
+                was: None,
+                version: vv(&[(1, 4), (2, 9)]),
+            },
+            BundledFile {
+                path: "nested/deep.bin".into(),
+                content: Some(vec![0u8, 1, 2, 255]),
+                was: None,
+                version: VersionVector::new(),
+            },
+            // A deletion: no bytes, but the hash of what it removed.
+            BundledFile {
+                path: "gone.txt".into(),
+                content: None,
+                was: Some(hash(9)),
+                version: vv(&[(3, 1)]),
+            },
+        ],
+    }));
+    roundtrip(Frame::BlockMap {
+        path: "big.bin".into(),
+        blocks: vec![hash(1), hash(2), hash(3)],
+        version: vv(&[(7, 42)]),
+    });
+    roundtrip(Frame::WantBlocks {
+        path: "big.bin".into(),
+        indices: vec![0, 3, 17],
+    });
+    roundtrip(Frame::Blocks {
+        path: "big.bin".into(),
+        blocks: vec![(0, vec![9u8; 128]), (3, vec![7u8; 64])],
+    });
+}
+
+/// The reconciliation types are the most nested thing on the wire, so they get
+/// their own round trip rather than riding on the generic one.
+#[test]
+fn a_reconciliation_exchange_survives() {
+    let mut fp = Fingerprint::ZERO;
+    fp.add(Fingerprint::of("some/path", &hash(4)));
+
+    let frame = Frame::Recon(Msg::Exchange(Batch {
+        claims: vec![RangeClaim {
+            range: Range {
+                lo: "aaa".into(),
+                hi: Some("zzz".into()),
+            },
+            count: 1234,
+            fingerprint: fp,
+        }],
+        listings: vec![Listing {
+            range: Range::all(),
+            items: vec![ItemRef {
+                path: "x/y.txt".into(),
+                hash: hash(5),
+            }],
+        }],
+        wants: vec![Range {
+            lo: "m".into(),
+            hi: None,
+        }],
+    }));
+    roundtrip(frame);
+    roundtrip(Frame::Recon(Msg::Done));
+}
+
+/// An unbounded upper bound is not the same as an empty one, and a format that
+/// blurs them would silently reconcile the wrong slice of the key space.
+#[test]
+fn an_open_ended_range_stays_open_ended() {
+    let open = Frame::Recon(Msg::Exchange(Batch {
+        claims: vec![RangeClaim {
+            range: Range {
+                lo: "k".into(),
+                hi: None,
+            },
+            count: 0,
+            fingerprint: Fingerprint::ZERO,
+        }],
+        ..Default::default()
+    }));
+    let closed = Frame::Recon(Msg::Exchange(Batch {
+        claims: vec![RangeClaim {
+            range: Range {
+                lo: "k".into(),
+                hi: Some(String::new()),
+            },
+            count: 0,
+            fingerprint: Fingerprint::ZERO,
+        }],
+        ..Default::default()
+    }));
+
+    assert_ne!(
+        encode(&open).unwrap(),
+        encode(&closed).unwrap(),
+        "an unbounded range encoded the same as one bounded by the empty string"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Refusing what it cannot understand
+// ---------------------------------------------------------------------------
+
+/// The trap. postcard would happily decode a differently-shaped struct into
+/// plausible nonsense, so a version mismatch has to be caught here.
+#[test]
+fn a_frame_from_another_protocol_version_is_refused() {
+    let mut bytes = encode(&Frame::Done).unwrap();
+    bytes[0] = VERSION.wrapping_add(1);
+
+    match decode(&bytes) {
+        Err(Error::Version { theirs }) => assert_eq!(theirs, VERSION.wrapping_add(1)),
+        other => panic!("a foreign version decoded as {other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_frame_is_refused() {
+    assert!(matches!(decode(&[]), Err(Error::Empty)));
+}
+
+#[test]
+fn a_truncated_frame_is_refused() {
+    let bytes = encode(&Frame::Want {
+        paths: vec!["a".into(), "b".into(), "c".into()],
+    })
+    .unwrap();
+    // Keep the version byte and lose most of the body.
+    let truncated = &bytes[..bytes.len() / 2];
+    assert!(
+        decode(truncated).is_err(),
+        "half a frame decoded without complaint"
+    );
+}
+
+#[test]
+fn garbage_is_refused_rather_than_guessed_at() {
+    let mut bytes = vec![VERSION];
+    bytes.extend_from_slice(&[0xFF; 64]);
+    // Whatever this does, it must not be a successful decode of something
+    // nobody sent.
+    if let Ok(frame) = decode(&bytes) {
+        panic!("random bytes decoded as {}", frame.kind());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The transport boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_frame_converts_to_a_message_and_back() {
+    let frame = Frame::Want {
+        paths: vec!["one".into(), "two".into()],
+    };
+    let msg: Message = frame.clone().into();
+    let back = Frame::try_from(&msg).expect("decode from message");
+    assert_eq!(back, frame);
+}
+
+/// Bundles target four megabytes and the transport caps a message at sixty-four,
+/// so the format has to carry a realistic one without complaint.
+#[test]
+fn a_bundle_sized_frame_encodes() {
+    let files: Vec<BundledFile> = (0..1000)
+        .map(|i| BundledFile {
+            path: format!("f{i:04}.dat"),
+            content: Some(vec![(i % 251) as u8; 4096]),
+            was: None,
+            version: vv(&[(1, i as u64)]),
+        })
+        .collect();
+    let frame = Frame::Bundle(Bundle { files });
+
+    let bytes = encode(&frame).expect("a 4 MiB bundle failed to encode");
+    assert!(
+        bytes.len() > 4_000_000,
+        "the payload vanished: {} bytes",
+        bytes.len()
+    );
+    assert_eq!(decode(&bytes).expect("decode"), frame);
+}

@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>syncapp</title>
+<style>
+  :root {
+    --bg: #101418; --card: #1a2027; --line: #2a333d;
+    --fg: #d7dee7; --dim: #7d8894; --accent: #4aa3ff;
+    --ok: #3fbf6f; --warn: #e0a63c; --bad: #e05c5c;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 880px; margin: 0 auto; padding: 24px 16px 60px;
+  }
+  h1 { font-size: 18px; font-weight: 600; display: flex; align-items: baseline; gap: 10px; }
+  h1 small { color: var(--dim); font-weight: 400; font-size: 13px; }
+  .state { display: inline-block; padding: 1px 10px; border-radius: 10px;
+           font-size: 12px; background: var(--card); border: 1px solid var(--line); }
+  .state.syncing { color: var(--accent); border-color: var(--accent); }
+  .state.scanning { color: var(--warn); border-color: var(--warn); }
+  .state.watching { color: var(--ok); }
+  .row { display: flex; gap: 24px; color: var(--dim); font-size: 13px; margin: 6px 0 20px; flex-wrap: wrap; }
+  .row b { color: var(--fg); font-weight: 600; }
+  .held {
+    background: #3a2620; border: 1px solid var(--bad); border-radius: 8px;
+    padding: 12px 16px; margin: 0 0 16px;
+  }
+  .held h3 { color: var(--bad); font-size: 14px; margin-bottom: 4px; }
+  .warn2 {
+    background: #38301d; border: 1px solid var(--warn); border-radius: 8px;
+    padding: 10px 16px; margin: 0 0 12px; font-size: 13px;
+  }
+  .held p { font-size: 13px; color: var(--fg); }
+  .held small { color: var(--dim); }
+  h2 { font-size: 13px; color: var(--dim); font-weight: 600; text-transform: uppercase;
+       letter-spacing: .06em; margin: 22px 0 10px; }
+  .peer {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 10px;
+  }
+  .peer .top { display: flex; align-items: center; gap: 10px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.on { background: var(--ok); }
+  .dot.sync { background: var(--accent); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .peer .name { font-weight: 600; }
+  .peer .addr { color: var(--dim); font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .bar { height: 5px; background: var(--line); border-radius: 3px; margin: 10px 0 6px; overflow: hidden; }
+  .bar div { height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
+  .stats { display: flex; gap: 18px; color: var(--dim); font-size: 12px; flex-wrap: wrap; }
+  .stats b { color: var(--fg); font-variant-numeric: tabular-nums; }
+  .ev { border-left: 2px solid var(--line); padding: 2px 0 2px 12px; margin-left: 4px;
+        color: var(--dim); font-size: 13px; }
+  .ev time { color: var(--dim); font-size: 11px; margin-right: 8px; font-variant-numeric: tabular-nums; }
+  .ev span { color: var(--fg); }
+  #err { color: var(--bad); font-size: 13px; margin: 12px 0; display: none; }
+  footer { color: var(--dim); font-size: 12px; margin-top: 28px; }
+  code { background: var(--card); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+  button {
+    background: var(--accent); color: #08121c; border: 0; border-radius: 7px;
+    padding: 8px 18px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.1); }
+  button:disabled { background: var(--line); color: var(--dim); cursor: default; }
+  .hint { color: var(--dim); font-size: 13px; align-self: center; }
+  .hint.bad { color: var(--bad); }
+  .hint.ok { color: var(--ok); }
+  .addrset { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+  .addrset input {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 12px; width: 190px;
+  }
+  .addrset button { padding: 5px 12px; font-size: 12px; background: var(--line); color: var(--fg); }
+  .addrset .msg { font-size: 12px; color: var(--dim); }
+  .scope { display: flex; gap: 8px; align-items: center; margin: -6px 0 14px; }
+  .scope input {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 12px; width: 260px;
+  }
+  .scope .hint { font-size: 12px; }
+  #check { background: var(--line); color: var(--fg); }
+  .check { font-size: 13px; margin: -8px 0 14px; display: none; }
+  .check.on { display: block; }
+  .check b { font-variant-numeric: tabular-nums; }
+  .check .same { color: var(--ok); }
+  .check .diff { color: var(--warn); }
+  .check small { color: var(--dim); display: block; margin-top: 3px; }
+  .stats .open-conf { cursor: pointer; text-decoration: underline dotted;
+                      text-underline-offset: 3px; }
+  .stats .open-conf:hover { filter: brightness(1.25); }
+  #modal { position: fixed; inset: 0; background: #000a; z-index: 10;
+           display: none; align-items: center; justify-content: center; padding: 20px; }
+  #modal.open { display: flex; }
+  #modal .box {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    width: 100%; max-width: 720px; max-height: 82vh; overflow: auto; padding: 16px 20px 20px;
+  }
+  #modal h3 { font-size: 15px; display: flex; align-items: baseline; gap: 12px; }
+  #modal h3 button { margin-left: auto; padding: 3px 10px; font-size: 12px;
+                     background: var(--line); color: var(--fg); }
+  #modal .what { color: var(--dim); font-size: 13px; margin: 8px 0 4px; }
+  .conf { border-top: 1px solid var(--line); padding: 9px 0 8px; font-size: 13px; }
+  .conf .p { word-break: break-all; }
+  .conf .where { color: var(--dim); font-size: 12px; margin-top: 2px; word-break: break-all; }
+  .conf .where code { font-size: 11px; }
+</style>
+</head>
+<body>
+  <h1>syncapp <span id="state" class="state">…</span>
+      <small id="device">…</small></h1>
+  <div class="row">
+    <span>папка <b id="folder">…</b></span>
+    <span>файлов <b id="files">…</b></span>
+    <span id="tombs-wrap" style="display:none">надгробий <b id="tombs"></b></span>
+    <span title="сколько занял последний опрос наблюдателя / обработка сети">такты
+      <b id="timings">…</b></span>
+  </div>
+
+  <div class="row" style="margin-top:10px">
+    <button id="sync">Синхронизировать</button>
+    <button id="check" title="Сравнить обе папки, ничего не передавая">Проверить</button>
+    <span id="syncmsg" class="hint"></span>
+  </div>
+  <div class="scope">
+    <input id="scope" type="text" placeholder="вся папка"
+           title="Подпапка внутри синхронизируемой, например notes или work/src. Пусто — вся папка.">
+    <span class="hint">— обе кнопки работают только по этой подпапке</span>
+  </div>
+  <div id="checkmsg" class="check"></div>
+  <div id="checkerr" class="check"></div>
+
+  <div id="modal"><div class="box">
+    <h3>Конфликты <span id="modal-count" class="hint"></span>
+        <button id="modal-x">закрыть</button></h3>
+    <p class="what">Один и тот же файл поменяли с обеих сторон, пока машины не
+       виделись, и ни одна история не старше другой. Победителя выбирает правило,
+       одинаковое на обеих машинах, — но <b>ничего не потеряно</b>: проигравшая
+       копия лежит рядом с папкой, в <code>.syncapp/conflicts</code>, и никуда
+       не синхронизируется.</p>
+    <p class="what"><b>Пути ниже — это сами файлы в папке, а не лишние копии.</b>
+       Удалять их не нужно: они синхронизируются, и удаление уедет на вторую
+       машину. Лишнее — только то, что лежит в <code>.syncapp/conflicts</code>:
+       эта папка вне синхронизируемого дерева, из неё удаление никуда не идёт.</p>
+    <p class="what">Что делать: открыть обе версии, оставить нужную, копию из
+       <code>.syncapp/conflicts</code> удалить. Если файл служебный — кэш, лог,
+       <code>.sqlite-shm</code> — копию можно удалить не глядя.</p>
+    <div id="modal-body"></div>
+  </div></div>
+
+  <div id="err">нет связи с демоном — он остановлен?</div>
+  <div id="warnings"></div>
+  <div id="held"></div>
+
+  <h2>Устройства</h2>
+  <div id="peers"></div>
+
+  <h2>События</h2>
+  <div id="events"></div>
+
+  <footer><code>/status.json</code> · обновляется раз в секунду</footer>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const num = n => Number(n).toLocaleString('ru-RU');
+const bytes = n => {
+  if (n < 1024) return n + ' B';
+  const u = ['KiB','MiB','GiB','TiB']; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i];
+};
+const speed = n => bytes(n) + '/с';
+const hhmm = t => new Date(t * 1000).toLocaleTimeString('ru-RU');
+
+const STATES = { scanning: 'сканирует', watching: 'наблюдает', syncing: 'синхронизирует' };
+
+function render(s) {
+  $('err').style.display = 'none';
+  $('device').textContent = (s.device_name || '') + ' · ' + s.device_id.slice(0, 8);
+  $('device').title = s.device_id;
+  $('state').textContent = STATES[s.state] || s.state;
+  $('state').className = 'state ' + s.state;
+  $('folder').textContent = s.folder;
+  $('files').textContent = num(s.files);
+  $('tombs-wrap').style.display = s.tombstones > 0 ? '' : 'none';
+  $('tombs').textContent = num(s.tombstones);
+  $('timings').textContent = `${s.watch_ms ?? 0} / ${s.net_ms ?? 0} мс`;
+
+  $('warnings').innerHTML = (s.warnings || []).map(w =>
+    `<div class="warn2">⚠ ${esc(w)}</div>`).join('');
+
+  $('held').innerHTML = s.held.map(h => `
+    <div class="held">
+      <h3>Удаления удержаны</h3>
+      <p>${esc(h.reason)}</p>
+      <small>от ${esc(h.peer)} в ${hhmm(h.at)} — ничего не удалено. Если это не авария,
+      а твоё намеренное удаление: перезапусти демон с <code>--force-deletions</code>,
+      дай ему примениться и запусти снова без флага. Удалённое ляжет в
+      <code>.syncapp/trash</code> и хранится 30 дней.</small>
+    </div>`).join('');
+
+  // Кто печатал в поле адреса и где стоял курсор — иначе следующая же
+  // перерисовка (раз в секунду) сотрёт набранное на середине слова.
+  const typing = document.activeElement;
+  const keepPeer = typing && typing.classList.contains('addr-in') ? typing.dataset.peer : null;
+  const keepAt = keepPeer ? typing.selectionStart : 0;
+
+  $('peers').innerHTML = s.peers.length ? s.peers.map(p => {
+    const dot = p.syncing ? 'sync' : (p.address ? 'on' : '');
+    // Прогресс по всей папке, а не по текущей волне сверки.
+    //
+    // Раньше здесь было получено/(получено+осталось), и это вводило в
+    // заблуждение: "осталось" — снимок волны, которую сверка разбирает прямо
+    // сейчас, а не остаток до конца. На папке в 1.7 млн файлов панель
+    // показывала "получено 944, осталось 15 085", когда на диске уже лежало
+    // 202 тысячи, и выглядело это как будто работа почти закончена.
+    //
+    // Пир сообщает размер своей папки в приветствии, так что честный
+    // знаменатель есть с первой секунды разговора.
+    // Файлы и байты сразу, потому что поодиночке они врут.
+    //
+    // Пока едет крупный файл, счётчик файлов стоит: файл появляется, только
+    // когда доедет последний блок. Снаружи это неотличимо от зависшей
+    // передачи — вопрос "почему прогресс встал" задавался трижды, и каждый раз
+    // на самом деле шло по десять мегабайт в секунду. Обратное тоже верно:
+    // тысячи мелких файлов двигают счётчик, почти не двигая байты.
+    const mine = s.files, theirs = p.peer_files;
+    const myBytes = s.bytes || 0, theirBytes = p.peer_bytes || 0;
+    const behind = theirs > mine ? theirs - mine : 0;
+    const pct = theirs > 0 ? Math.min(100, Math.round(100 * mine / theirs)) : 0;
+    const pctBytes = theirBytes > 0 ? Math.min(100, Math.round(100 * myBytes / theirBytes)) : 0;
+    // Полоса идёт по байтам: они двигаются равномерно, а файлы — рывками.
+    const showBar = theirs > 0 && behind > 0;
+    return `
+    <div class="peer">
+      <div class="top">
+        <div class="dot ${dot}"></div>
+        <div class="name" title="${esc(p.id)}">${esc(p.name || p.short)}</div>
+        <div class="addr">${p.address ? esc(p.address) : 'не найден в сети'}</div>
+      </div>
+      <div class="stats" style="margin-top:6px"><span style="color:var(--fg)">${esc(p.activity || '')}</span></div>
+      ${showBar ? `<div class="bar"><div style="width:${pctBytes || pct}%"></div></div>` : ''}
+      <div class="stats" style="margin-top:${showBar ? 0 : 8}px">
+        ${showBar ? `<span style="color:var(--fg)">${bytes(myBytes)} из ${bytes(theirBytes)} (<b>${pctBytes}%</b>)</span>` : ''}
+        ${showBar ? `<span>файлов <b>${num(mine)}</b> из <b>${num(theirs)}</b> — осталось ${num(behind)}</span>` : ''}
+        ${theirs > 0 && behind === 0 ? `<span>обе папки по <b>${num(mine)}</b> файлов, ${bytes(myBytes)}</span>` : ''}
+        ${p.rate ? `<span style="color:var(--fg)">скорость <b>${speed(p.rate)}</b></span>` : ''}
+        <span>принято <b>${bytes(p.bytes_received)}</b></span>
+        <span>отдано файлов <b>${num(p.files_sent)}</b></span>
+        ${p.deletions_applied > 0 ? `<span>удалений <b>${num(p.deletions_applied)}</b></span>` : ''}
+        ${p.conflicts > 0 ? `<span class="open-conf" data-peer="${esc(p.id)}" style="color:var(--warn)"
+              title="показать, какие файлы">конфликтов <b>${num(p.conflicts)}</b></span>` : ''}
+        ${p.conflicts_settled > 0 ? `<span title="файлы, которые пересоздаёт сам инструмент — кэш байткода в __pycache__. Победитель выбран тем же правилом, но копия не сохранялась: она появится заново.">улажено само <b>${num(p.conflicts_settled)}</b></span>` : ''}
+      </div>
+      <div class="addrset">
+        <input type="text" placeholder="${p.address ? esc(p.address) : '192.168.1.5'}"
+               value="${esc(addrText[p.id] || '')}"
+               data-peer="${esc(p.id)}" class="addr-in">
+        <button class="addr-go" data-peer="${esc(p.id)}">Задать адрес</button>
+        <span class="msg">${esc(addrMsg[p.id] || portHint(s))}</span>
+      </div>
+    </div>`;
+  }).join('') : '<div class="ev">никто не спарен — запусти <code>syncapp pair</code></div>';
+
+  if (keepPeer) {
+    // id пира — 64 шестнадцатеричных знака, в селектор попадает как есть.
+    const back = $('peers').querySelector('.addr-in[data-peer="' + keepPeer + '"]');
+    if (back) { back.focus(); back.setSelectionRange(keepAt, keepAt); }
+  }
+
+  $('events').innerHTML = s.events.slice(0, 30).map(e =>
+    `<div class="ev"><time>${hhmm(e.at)}</time><span>${esc(e.text)}</span></div>`
+  ).join('') || '<div class="ev">пока тихо</div>';
+}
+
+// Токен подставляет сам демон, когда отдаёт эту страницу. Он нужен только
+// маршруту /sync — единственному, который что-то делает: чтение остаётся
+// открытым, как и было задумано (GUI-PLAN §4).
+const TOKEN = '__TOKEN__';
+
+// Нажимали ли кнопку в этой вкладке. Только это и ведём у себя: занят демон
+// или нет — знает демон, и он теперь об этом говорит.
+//
+// Раньше здесь была догадка «нажали, а демон не занят — значит закончили», и
+// она была неверной ровно в тот момент, когда её и спрашивали. Между нажатием
+// и первой открытой сессией проходит несколько секунд: демон забирает просьбу
+// на своём такте, а звонит из двух машин только одна — вторая уступает по
+// старшинству id и ждёт ещё несколько секунд. В это окно «не занят» означает
+// «ещё не начал», а кнопка через секунду рапортовала «готово» и
+// разблокировалась. Синхронизация при этом шла, но выглядело так, будто
+// нажатие пропало, и её жали снова и снова.
+let pressed = false;
+
+function syncButton(s) {
+  const btn = $('sync'), msg = $('syncmsg');
+  const reachable = (s.peers || []).filter(p => p.address).length;
+  const busy = s.state === 'syncing' || (s.peers || []).some(p => p.syncing);
+  // Просьба живёт, пока демон её не отработал: сначала он её ещё не забрал
+  // (sync_requested), потом забрал и не дозвонился (pending), потом сессия
+  // открыта (busy). Три флага подряд, без разрывов между ними, — именно
+  // поэтому демон и выставляет pending в тот же миг, что снимает
+  // sync_requested.
+  const working = s.sync_requested || s.pending || busy;
+
+  if (pressed && !working) {
+    pressed = false;
+    msg.textContent = 'готово — папки совпадают';
+    msg.className = 'hint ok';
+  }
+  if (pressed || working) {
+    btn.disabled = true;
+    btn.textContent = busy ? 'Синхронизирую…' : 'Начинаю…';
+    return;
+  }
+  btn.textContent = 'Синхронизировать';
+  btn.disabled = reachable === 0;
+  if (reachable === 0) {
+    if (!msg.textContent) {
+      msg.textContent = (s.peers || []).length ? 'пир не в сети' : 'никто не спарен';
+      msg.className = 'hint bad';
+      // Помечаем, потому что снимать её потом можно, а чужой ответ демона —
+      // нельзя: он про то, что человек только что сделал.
+      msg.dataset.why = 'unreachable';
+    }
+  } else if (msg.dataset.why === 'unreachable') {
+    // Пир нашёлся — жалоба протухла. Иначе она висит поверх работающей кнопки:
+    // демон при старте сначала индексирует и только потом видит пиров.
+    msg.textContent = '';
+    msg.className = 'hint';
+    delete msg.dataset.why;
+  }
+}
+
+// Набранное в полях адреса и ответ демона на него, по пирам.
+//
+// Живёт здесь, а не в DOM: карточки пиров перерисовываются раз в секунду, и
+// innerHTML сносит узлы вместе с содержимым — без этой памяти адрес стирался
+// на середине слова, а "адрес задан" исчезало раньше, чем его прочитают.
+const addrText = {}, addrMsg = {};
+
+// Что написано под полем, пока демон ничего не ответил.
+//
+// Порт спрашивать незачем: у пары один и тот же порт с обеих сторон, демон
+// свой знает и подставит его сам. Но человеку, который видит поле впервые,
+// это надо сказать — иначе он идёт искать порт ровно в тот момент, когда у
+// него и так что-то не работает.
+const portHint = s => s.port
+  ? 'можно без порта — подставлю ' + s.port
+  : 'адрес вида 192.168.1.5';
+
+// Карточки пиров перерисовываются каждую секунду, поэтому слушаем на
+// контейнере, а не на кнопках: обработчик, повешенный на кнопку, умрёт при
+// первой же перерисовке.
+$('peers').addEventListener('input', e => {
+  const inp = e.target.closest('.addr-in');
+  if (inp) addrText[inp.dataset.peer] = inp.value;
+});
+
+$('peers').addEventListener('keydown', e => {
+  const inp = e.target.closest('.addr-in');
+  if (inp && e.key === 'Enter') setAddr(inp.dataset.peer);
+});
+
+$('peers').addEventListener('click', e => {
+  const btn = e.target.closest('.addr-go');
+  if (btn) { setAddr(btn.dataset.peer); return; }
+  const chip = e.target.closest('.open-conf');
+  if (chip) { openConflicts = chip.dataset.peer; conflictModal(last); }
+});
+
+// Чей список конфликтов открыт, или null. Само окно живёт вне #peers, иначе
+// перерисовка карточек закрывала бы его раз в секунду.
+let openConflicts = null;
+// Последний ответ демона — чтобы окно можно было наполнить в момент клика, а
+// не ждать следующего опроса.
+let last = null;
+// Что уже написано в окне: переписывать одно и то же раз в секунду значит
+// сбрасывать прокрутку под руками у того, кто читает.
+let shown = '';
+
+$('modal-x').addEventListener('click', closeConflicts);
+$('modal').addEventListener('click', e => {
+  // Клик мимо коробки — по фону — закрывает.
+  if (e.target === $('modal')) closeConflicts();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeConflicts();
+});
+
+function closeConflicts() {
+  openConflicts = null;
+  shown = '';
+  $('modal').classList.remove('open');
+}
+
+function conflictModal(s) {
+  if (!openConflicts || !s) return;
+  const p = (s.peers || []).find(p => p.id === openConflicts);
+  if (!p) return closeConflicts();
+
+  const files = p.conflict_files || [];
+  const html = files.map(c => `
+    <div class="conf">
+      <div class="p">${esc(c.path)}</div>
+      <div class="where">${c.we_kept
+        ? 'на диске осталась твоя версия — здесь делать нечего. Проигравшая копия '
+          + 'лежит на второй машине, в её <code>.syncapp/conflicts</code>'
+        : (c.set_aside
+            ? 'на диске версия второй машины. Твоя не потеряна, она здесь — '
+              + 'её и можно удалить, если не нужна:<br><code>' + esc(c.set_aside) + '</code>'
+            : 'на диске версия второй машины — сохранять с этой стороны было нечего')}</div>
+    </div>`).join('')
+    || '<div class="conf"><div class="where">Список пуст: конфликты были в '
+       + 'сессиях, которых демон уже не помнит. Сами копии никуда не делись — '
+       + 'смотри <code>.syncapp/conflicts</code> в папке.</div></div>';
+
+  // Список — выборка: счётчик считает дальше, чем сессия помнит путей.
+  const tail = p.conflicts > files.length && files.length
+    ? `<div class="conf"><div class="where">показаны ${num(files.length)} из
+       ${num(p.conflicts)} — остальные в <code>.syncapp/conflicts</code></div></div>`
+    : '';
+
+  if (html + tail !== shown) {
+    shown = html + tail;
+    $('modal-body').innerHTML = shown;
+    $('modal-count').textContent = num(p.conflicts) + ' · ' + (p.name || p.short);
+  }
+  $('modal').classList.add('open');
+}
+
+async function setAddr(peer) {
+  const addr = (addrText[peer] || '').trim();
+  if (!addr) { addrMsg[peer] = 'впиши адрес'; return; }
+
+  addrMsg[peer] = 'применяю…';
+  try {
+    const r = await fetch('/peer-addr?token=' + encodeURIComponent(TOKEN)
+      + '&peer=' + encodeURIComponent(peer) + '&addr=' + encodeURIComponent(addr),
+      { method: 'POST' });
+    const j = await r.json();
+    // Порт дописывает демон, поэтому в ответе приходит адрес целиком — и
+    // человек видит, куда на самом деле пойдёт дозвон.
+    addrMsg[peer] = j.ok ? 'адрес задан: ' + j.addr : (j.reason || 'не вышло');
+    if (j.ok) addrText[peer] = '';
+  } catch {
+    addrMsg[peer] = 'демон не отвечает';
+  }
+}
+
+// Проверка — это не синхронизация с отчётом. Синхронизация рассказывает о том
+// моменте, когда началась, и идёт минутами; здесь обе стороны считают сводку по
+// всей папке прямо сейчас и сравнивают её. Совпали счёт и 256-битная сумма по
+// путям и содержимому — папки одинаковы, и это не совпадение чисел.
+$('check').addEventListener('click', async () => {
+  // Отказ пишем отдельной строкой, а не поверх вердикта: вердикт стоит до
+  // следующей проверки и остаётся верным, а "попробуй позже" живёт минуту.
+  const btn = $('check'), err = $('checkerr');
+  btn.disabled = true;
+  err.className = 'check on';
+  err.textContent = 'считаю обе папки…';
+  try {
+    const r = await fetch('/audit?token=' + encodeURIComponent(TOKEN) + scopeParam(),
+      { method: 'POST' });
+    const j = await r.json();
+    if (j.ok) {
+      awaiting = true;   // ответ придёт в status.json, его рисует checkPanel()
+    } else {
+      err.innerHTML = '<span class="diff">' + esc(j.reason || 'не вышло') + '</span>';
+      btn.disabled = false;
+    }
+  } catch {
+    err.innerHTML = '<span class="diff">демон не отвечает</span>';
+    btn.disabled = false;
+  }
+});
+
+// Подпапка, на которую нацелены обе кнопки. Пусто — вся папка.
+//
+// Нужна, когда общий ответ бесполезен: папка, в которую что-то пишет
+// постоянно, никогда не покажет совпадение, а вопрос у человека про тот кусок,
+// в котором он только что работал.
+const scopeParam = () => {
+  const v = $('scope').value.trim();
+  return v ? '&path=' + encodeURIComponent(v) : '';
+};
+
+// Последний показанный ответ, чтобы не перерисовывать одно и то же раз в секунду.
+let shownAudit = '';
+// Ждём ответа на нажатие: пока ждём, старый вердикт остаётся на месте, но под
+// ним написано, что идёт счёт.
+let awaiting = false;
+
+function checkPanel(s) {
+  const out = $('checkmsg'), btn = $('check');
+  const p = (s.peers || []).find(p => p.audit);
+  if (!p) return;
+  const a = p.audit;
+  const what = a.scope ? `«${esc(a.scope)}»` : 'папки';
+  const html = a.agree
+    ? `<span class="same">${what} совпада${a.scope ? 'ет' : 'ют'}</span> — <b>${num(a.ours_files)}</b> файлов,
+       ${bytes(a.ours_bytes)}, сводки сошлись
+       <small>проверено в ${hhmm(a.at)}: сравнивались не счётчики, а 256-битная сумма
+       по всем путям и содержимому</small>`
+    : `<span class="diff">${what} различа${a.scope ? 'ется' : 'ются'}</span> —
+       здесь <b>${num(a.ours_files)}</b> файлов (${bytes(a.ours_bytes)}),
+       у второй машины <b>${num(a.theirs_files)}</b> (${bytes(a.theirs_bytes)})
+       <small>проверено в ${hhmm(a.at)}${a.ours_files === a.theirs_files
+         ? ' — счёт одинаковый, а содержимое нет: нажми «Синхронизировать»'
+         : ' — нажми «Синхронизировать»'}</small>`;
+  if (html !== shownAudit) {
+    shownAudit = html;
+    out.innerHTML = html;
+    out.className = 'check on';
+    // Новый ответ пришёл — строке ожидания больше нечего сообщать.
+    if (awaiting) {
+      awaiting = false;
+      $('checkerr').textContent = '';
+      $('checkerr').className = 'check';
+    }
+  }
+  btn.disabled = false;
+}
+
+$('sync').addEventListener('click', async () => {
+  const btn = $('sync'), msg = $('syncmsg');
+  btn.disabled = true;
+  msg.textContent = 'проверяю связь…';
+  msg.className = 'hint';
+  try {
+    const r = await fetch('/sync?token=' + encodeURIComponent(TOKEN) + scopeParam(),
+      { method: 'POST' });
+    const j = await r.json();
+    if (!j.ok) {
+      // Демон уже проверил, есть ли с кем говорить, и сказал почему нет.
+      msg.textContent = j.reason || 'не вышло';
+      msg.className = 'hint bad';
+      btn.disabled = false;
+      return;
+    }
+    pressed = true;
+    msg.textContent = 'связь есть — начинаю';
+    msg.className = 'hint';
+  } catch {
+    msg.textContent = 'демон не отвечает';
+    msg.className = 'hint bad';
+    btn.disabled = false;
+  }
+});
+
+async function tick() {
+  try {
+    const r = await fetch('/status.json', { cache: 'no-store' });
+    const s = await r.json();
+    last = s;
+    render(s);
+    syncButton(s);
+    checkPanel(s);
+    conflictModal(s);
+  } catch {
+    $('err').style.display = '';
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

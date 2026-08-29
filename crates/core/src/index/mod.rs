@@ -1,0 +1,1012 @@
+//! The on-disk index.
+//!
+//! Phase 0 measured 398 MiB just to hold 2M paths in a `Vec` (§3), so an
+//! in-memory index was never an option. Everything here is built around
+//! streaming entries to disk as the scanner produces them.
+//!
+//! # Schema
+//!
+//! ```text
+//! files:    (folder, path)      → FileMeta          primary, ordered for prefix scans
+//! byid:     (folder, file_id)   → path              deletions and renames
+//! byhash:   (hash, folder, path) → ()               rename detection, dedup
+//! versions: (folder, path)      → VersionVector     who edited what, and when
+//! ```
+//!
+//! # Deletions are rows, not absences
+//!
+//! A deleted path keeps its row, with [`FileMeta::DELETED`] set and
+//! [`TOMBSTONE_HASH`] as its content hash. That is what lets a deletion cross
+//! the wire at all: reconciliation compares fingerprints over (path, hash), so a
+//! peer that deleted a file and a peer that never had it now summarise
+//! differently, and the difference is found by the same machinery as any other.
+//!
+//! Removing the row instead — which is what the first version did — makes those
+//! two peers indistinguishable, and the only safe reading of that is "the file
+//! has not arrived yet". Deletions would never propagate, which is exactly the
+//! state this was in.
+//!
+//! Tombstones are not kept forever; see [`Index::sweep_tombstones`].
+//!
+//! # Version vectors live beside the meta, not inside it
+//!
+//! [`FileMeta`] is a fixed 80 bytes and a vector is not fixed-size. Putting it
+//! in a second table keeps the primary record compact — the thing that lets 2M
+//! files fit — and keeps the scanner's hot path, which does not care about
+//! vectors, reading the same bytes it always did.
+//!
+//! `byid` is not an optimisation. Phase 0 arrived at it from two directions:
+//! the unprivileged USN journal omits filenames, so a deletion can only be
+//! identified by file reference number (§1); and FSEvents delivers renames as
+//! two unlinked events that can only be rejoined by inode (§2). Neither
+//! platform's change feed is self-describing, and both need a stable id.
+//!
+//! `byhash` makes rename detection free: a file that vanishes and reappears
+//! with the same content hash transfers zero bytes.
+//!
+//! # Why no storage trait
+//!
+//! [`crate::fs::FileSystem`] earns its indirection by making crash injection
+//! possible. A store abstraction would not: an embedded database does its own
+//! filesystem calls, below our seam, so the crash sweep cannot reach inside it
+//! and we simply rely on its ACID guarantees. What the sweep *does* cover is the
+//! interaction — that the index is committed only after the data it describes is
+//! durable. Swapping engines means rewriting this one file.
+//!
+//! # Key encoding
+//!
+//! Keys are byte strings, encoded by hand rather than through a derive: the
+//! ordering is load-bearing. `folder` is big-endian so that keys sort by folder
+//! first and then bytewise by path, which is what makes a prefix range scan
+//! return exactly one folder's subtree.
+
+use std::path::Path;
+
+use redb::{Database, ReadableTable, TableDefinition};
+
+use crate::net::PeerId;
+use crate::versions::VersionVector;
+
+pub type FolderId = u64;
+/// FRN on Windows, inode on macOS. 0 means "unknown".
+pub type FileId = u64;
+pub type Hash = [u8; 32];
+
+const FILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("files");
+const BYID: TableDefinition<&[u8], &[u8]> = TableDefinition::new("byid");
+const BYHASH: TableDefinition<&[u8], ()> = TableDefinition::new("byhash");
+/// Encoded [`crate::versions::VersionVector`] per path. Absent means empty.
+const VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("versions");
+/// Small counters, currently just the scan generation per folder.
+const STATE: TableDefinition<&[u8], u64> = TableDefinition::new("state");
+/// Opaque per-folder blobs, currently the watcher's saved position.
+const STATE_BLOB: TableDefinition<&[u8], &[u8]> = TableDefinition::new("state_blob");
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("index: {0}")]
+    Db(String),
+    #[error("index: corrupt record: {0}")]
+    Corrupt(&'static str),
+}
+
+macro_rules! db_err {
+    ($e:expr) => {
+        $e.map_err(|e| Error::Db(e.to_string()))
+    };
+}
+
+/// The content hash a deleted path carries.
+///
+/// All zeros, which no real file will produce — blake3 of anything, the empty
+/// input included, is something else. It has to be *some* value rather than an
+/// absence, because reconciliation summarises (path, hash) pairs and a deletion
+/// only travels if it changes that summary.
+///
+/// The value is not arbitrary. [`crate::versions::resolve`] breaks a genuinely
+/// concurrent conflict by keeping the larger hash, so all-zeros means an edit
+/// beats a delete whenever the two happened without knowledge of each other —
+/// the safe direction, and the one every tool worth trusting picks.
+pub const TOMBSTONE_HASH: Hash = [0u8; 32];
+
+/// What the index records about one file.
+///
+/// Encoded as a fixed 80 bytes, which keeps the store compact: at 2M files the
+/// values alone are 160 MB, and there is no serialisation format to version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub size: u64,
+    /// For a live file, its modification time. For a tombstone, **when it was
+    /// deleted** — which is what [`Index::sweep_tombstones`] ages them out on.
+    pub mtime_ns: i64,
+    pub file_id: FileId,
+    pub content_hash: Hash,
+    /// The local edit counter. The full history is in the `versions` table;
+    /// this is kept because the scanner writes it without needing to read one.
+    pub version: u64,
+    /// Which scan last saw this file. See [`Index::sweep_stale`].
+    pub generation: u64,
+    /// Currently only [`FileMeta::DELETED`].
+    pub flags: u64,
+}
+
+pub const META_BYTES: usize = 80;
+/// What the record was before flags were added. Decoding accepts it and reads
+/// the flags as zero, so an index written by an older build opens rather than
+/// reporting itself corrupt.
+const META_BYTES_V1: usize = 72;
+
+impl FileMeta {
+    /// The path was deleted. The row survives so the deletion can propagate.
+    pub const DELETED: u64 = 1 << 0;
+
+    pub fn is_deleted(&self) -> bool {
+        self.flags & Self::DELETED != 0
+    }
+
+    /// The tombstone for a path, recording when it went and **what** went.
+    ///
+    /// `was` is the hash of the content the deletion removed, and it is what
+    /// lets a deletion beat a stale copy even when the version vectors have
+    /// diverged: "I deleted exactly these bytes" is decidable without trusting
+    /// either history. The row still *reconciles* as [`TOMBSTONE_HASH`] — see
+    /// [`FileMeta::recon_hash`] — or the deletion would be invisible on the
+    /// wire.
+    pub fn tombstone(at_ns: i64, generation: u64, was: Hash) -> Self {
+        FileMeta {
+            size: 0,
+            mtime_ns: at_ns,
+            file_id: 0,
+            content_hash: was,
+            version: 0,
+            generation,
+            flags: Self::DELETED,
+        }
+    }
+
+    /// The hash this row contributes to reconciliation: the content for a live
+    /// file, the tombstone sentinel for a deleted one. A tombstone remembers
+    /// the hash it deleted in `content_hash`, and fingerprinting *that* would
+    /// make the deletion indistinguishable from the file it deleted.
+    pub fn recon_hash(&self) -> Hash {
+        if self.is_deleted() {
+            TOMBSTONE_HASH
+        } else {
+            self.content_hash
+        }
+    }
+
+    fn encode(&self) -> [u8; META_BYTES] {
+        let mut b = [0u8; META_BYTES];
+        b[0..8].copy_from_slice(&self.size.to_le_bytes());
+        b[8..16].copy_from_slice(&self.mtime_ns.to_le_bytes());
+        b[16..24].copy_from_slice(&self.file_id.to_le_bytes());
+        b[24..56].copy_from_slice(&self.content_hash);
+        b[56..64].copy_from_slice(&self.version.to_le_bytes());
+        b[64..72].copy_from_slice(&self.generation.to_le_bytes());
+        b[72..80].copy_from_slice(&self.flags.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() < META_BYTES_V1 {
+            return Err(Error::Corrupt("meta too short"));
+        }
+        let mut content_hash = [0u8; 32];
+        content_hash.copy_from_slice(&b[24..56]);
+        Ok(FileMeta {
+            size: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            mtime_ns: i64::from_le_bytes(b[8..16].try_into().unwrap()),
+            file_id: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            content_hash,
+            version: u64::from_le_bytes(b[56..64].try_into().unwrap()),
+            generation: u64::from_le_bytes(b[64..72].try_into().unwrap()),
+            flags: if b.len() >= META_BYTES {
+                u64::from_le_bytes(b[72..80].try_into().unwrap())
+            } else {
+                0
+            },
+        })
+    }
+
+    /// Whether the file looks unchanged since this was recorded.
+    ///
+    /// Phase 0's rule: never rehash unless this tuple moved (§3). Reading a
+    /// cold small file costs ~190 µs against ~0.9 µs to stat it, so the whole
+    /// scanner design rests on this comparison being trusted.
+    pub fn looks_unchanged(&self, size: u64, mtime_ns: i64, file_id: FileId) -> bool {
+        self.size == size
+            && self.mtime_ns == mtime_ns
+            && (self.file_id == file_id || self.file_id == 0 || file_id == 0)
+    }
+}
+
+fn key_path(folder: FolderId, path: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(8 + path.len());
+    k.extend_from_slice(&folder.to_be_bytes());
+    k.extend_from_slice(path.as_bytes());
+    k
+}
+
+fn key_id(folder: FolderId, id: FileId) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(&folder.to_be_bytes());
+    k[8..16].copy_from_slice(&id.to_be_bytes());
+    k
+}
+
+fn gen_key(folder: FolderId) -> Vec<u8> {
+    let mut k = b"gen:".to_vec();
+    k.extend_from_slice(&folder.to_be_bytes());
+    k
+}
+
+fn watch_key(folder: FolderId) -> Vec<u8> {
+    let mut k = b"watch:".to_vec();
+    k.extend_from_slice(&folder.to_be_bytes());
+    k
+}
+
+fn key_hash(hash: &Hash, folder: FolderId, path: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(32 + 8 + path.len());
+    k.extend_from_slice(hash);
+    k.extend_from_slice(&folder.to_be_bytes());
+    k.extend_from_slice(path.as_bytes());
+    k
+}
+
+/// Upper bound for a prefix range scan: the prefix with its last byte bumped.
+/// `None` when every byte is 0xFF, meaning the scan runs to the end.
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last != 0xFF {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Page cache size. Measured at 2M entries: resident memory tracks this almost
+/// exactly, at roughly cache + 40 MiB, while ingest rate barely moves —
+/// 37 k/sec at 32 MiB against 43 k/sec at 128 MiB. 64 MiB lands at ~100 MiB
+/// resident, which leaves most of the 200 MiB process budget for the scanner
+/// and hasher rather than spending it here.
+pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Entries per write transaction during a bulk scan.
+///
+/// The number of commits is what matters, not the batch size: at 2M entries,
+/// twenty commits ingest at 26 k/sec and two at 40 k/sec. Commits are where a
+/// copy-on-write B-tree pays, because the previous root has to stay alive until
+/// the new one is durable — which is also why any run with two or more commits
+/// occupies twice the disk of a single-transaction run.
+///
+/// Larger is faster, and the cost of going too large is only lost progress: an
+/// interrupted scan rolls its batch back and rescans it. It is never incorrect.
+pub const DEFAULT_INGEST_BATCH: usize = 500_000;
+
+/// How long a tombstone is kept.
+///
+/// The number is a trade with one bad side. Too short and a peer that was away
+/// longer than this reconnects, finds no record of the deletion, and offers the
+/// file back as new — a deleted file returning from the dead, which is the
+/// failure people actually notice. Too long and the index carries rows for files
+/// nobody remembers. Ninety days is longer than a laptop is plausibly shut in a
+/// drawer and short enough that a churning folder does not accumulate forever.
+pub const DEFAULT_TOMBSTONE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Wall-clock nanoseconds. Used only for ageing tombstones out, never for
+/// deciding which version of a file is newer — that is what version vectors are
+/// for, and Phase 0 was explicit that clocks on three machines do not agree.
+pub fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+pub struct Index {
+    db: Database,
+}
+
+impl Index {
+    /// Opens or creates the index with [`DEFAULT_CACHE_BYTES`].
+    pub fn open_default(path: &Path) -> Result<Self> {
+        Self::open(path, DEFAULT_CACHE_BYTES)
+    }
+
+    /// Opens or creates the index.
+    ///
+    /// `cache_bytes` caps the page cache, which is what keeps resident memory
+    /// under control on a large corpus. Phase 1 targets under 200 MiB at 2M
+    /// files — below what Phase 0 spent on the path list alone.
+    pub fn open(path: &Path, cache_bytes: usize) -> Result<Self> {
+        let db = db_err!(Database::builder().set_cache_size(cache_bytes).create(path))?;
+        // Create the tables up front so readers never race a missing table.
+        let txn = db_err!(db.begin_write())?;
+        {
+            db_err!(txn.open_table(FILES))?;
+            db_err!(txn.open_table(BYID))?;
+            db_err!(txn.open_table(BYHASH))?;
+            db_err!(txn.open_table(VERSIONS))?;
+            db_err!(txn.open_table(STATE))?;
+            db_err!(txn.open_table(STATE_BLOB))?;
+        }
+        db_err!(txn.commit())?;
+        Ok(Self { db })
+    }
+
+    /// Starts a write batch. Nothing is visible or durable until
+    /// [`Ingest::commit`].
+    pub fn ingest(&self) -> Result<Ingest> {
+        Ok(Ingest {
+            txn: Some(db_err!(self.db.begin_write())?),
+            n: 0,
+        })
+    }
+
+    pub fn get(&self, folder: FolderId, path: &str) -> Result<Option<FileMeta>> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let key = key_path(folder, path);
+        match db_err!(table.get(key.as_slice()))? {
+            Some(v) => Ok(Some(FileMeta::decode(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A path's edit history. An absent row is an empty vector: a file nobody
+    /// has recorded an edit to has no history, which is the same thing.
+    pub fn version_of(&self, folder: FolderId, path: &str) -> Result<VersionVector> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(VERSIONS))?;
+        let key = key_path(folder, path);
+        Ok(match db_err!(table.get(key.as_slice()))? {
+            Some(v) => VersionVector::decode(v.value())
+                .ok_or(Error::Corrupt("version vector does not decode"))?,
+            None => VersionVector::new(),
+        })
+    }
+
+    /// The path a file id currently occupies. This is how a deletion reported
+    /// by the change feed — which carries an id and no name — becomes a path.
+    pub fn path_of(&self, folder: FolderId, id: FileId) -> Result<Option<String>> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(BYID))?;
+        match db_err!(table.get(key_id(folder, id).as_slice()))? {
+            Some(v) => Ok(Some(
+                String::from_utf8(v.value().to_vec())
+                    .map_err(|_| Error::Corrupt("path is not utf-8"))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Everything already known to have this content. A non-empty answer means
+    /// a rename or a duplicate, and nothing needs transferring.
+    pub fn by_hash(&self, hash: &Hash) -> Result<Vec<(FolderId, String)>> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(BYHASH))?;
+        let start = hash.to_vec();
+        let mut out = Vec::new();
+        let iter = match prefix_end(&start) {
+            Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        for row in iter {
+            let (k, _) = db_err!(row)?;
+            let k = k.value();
+            if k.len() < 40 {
+                return Err(Error::Corrupt("byhash key too short"));
+            }
+            let folder = u64::from_be_bytes(k[32..40].try_into().unwrap());
+            let path = String::from_utf8(k[40..].to_vec())
+                .map_err(|_| Error::Corrupt("path is not utf-8"))?;
+            out.push((folder, path));
+        }
+        Ok(out)
+    }
+
+    /// Every path in a folder under `prefix`, in order.
+    /// Removes every entry under `prefix` outright, tombstones included.
+    ///
+    /// For rows that should never have been there — not for deleting files. A
+    /// tombstone *announces* a deletion, and announcing one for a path the
+    /// folder never legitimately held makes the peer delete its own copy of
+    /// something it was right to keep. The honest repair for an entry that was a
+    /// mistake is that it never existed.
+    ///
+    /// Written for exactly one such mistake: the change feed indexed the
+    /// engine's own control directory (see [`crate::walk::is_control_path`]),
+    /// and the rows outlive the fix.
+    pub fn forget_prefix(&self, folder: FolderId, prefix: &str) -> Result<u64> {
+        let rows = self.scan_prefix(folder, prefix)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut ing = self.ingest()?;
+        for (path, _) in &rows {
+            ing.remove(folder, path)?;
+        }
+        ing.commit()?;
+        Ok(rows.len() as u64)
+    }
+
+    pub fn scan_prefix(&self, folder: FolderId, prefix: &str) -> Result<Vec<(String, FileMeta)>> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let start = key_path(folder, prefix);
+        let mut out = Vec::new();
+        let iter = match prefix_end(&start) {
+            Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        for row in iter {
+            let (k, v) = db_err!(row)?;
+            let k = k.value();
+            let path = String::from_utf8(k[8..].to_vec())
+                .map_err(|_| Error::Corrupt("path is not utf-8"))?;
+            out.push((path, FileMeta::decode(v.value())?));
+        }
+        Ok(out)
+    }
+
+    /// Streams every entry in a folder, in path order.
+    ///
+    /// The streaming form exists because the materialising one does not scale:
+    /// [`Index::scan_prefix`] is fine for a subtree but collecting two million
+    /// entries to compare two folders would spend the memory the index was
+    /// built to save.
+    pub fn for_each<F>(&self, folder: FolderId, mut f: F) -> Result<u64>
+    where
+        F: FnMut(&str, &FileMeta) -> Result<()>,
+    {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let start = folder.to_be_bytes().to_vec();
+        let iter = match prefix_end(&start) {
+            Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        let mut n = 0u64;
+        for row in iter {
+            let (k, v) = db_err!(row)?;
+            let key = k.value();
+            let path =
+                std::str::from_utf8(&key[8..]).map_err(|_| Error::Corrupt("path is not utf-8"))?;
+            f(path, &FileMeta::decode(v.value())?)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Streams one half-open range of paths, `lo` included and `hi` excluded.
+    ///
+    /// A real range scan, not a filtered full scan. Reconciliation asks about
+    /// ranges constantly and its entire value is being cheaper than reading
+    /// everything — doing this by scanning the folder and discarding would make
+    /// each step O(files) and the algorithm pointless.
+    pub fn for_range<F>(&self, folder: FolderId, lo: &str, hi: Option<&str>, mut f: F) -> Result<()>
+    where
+        F: FnMut(&str, &FileMeta) -> Result<()>,
+    {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let start = key_path(folder, lo);
+        // Without an upper bound the scan still has to stop at the folder's end,
+        // or it would run into the next folder's keys.
+        let end = match hi {
+            Some(h) => Some(key_path(folder, h)),
+            None => prefix_end(&folder.to_be_bytes()),
+        };
+        let iter = match &end {
+            Some(e) => db_err!(table.range(start.as_slice()..e.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        for row in iter {
+            let (k, v) = db_err!(row)?;
+            let key = k.value();
+            let path =
+                std::str::from_utf8(&key[8..]).map_err(|_| Error::Corrupt("path is not utf-8"))?;
+            f(path, &FileMeta::decode(v.value())?)?;
+        }
+        Ok(())
+    }
+
+    /// Live files in a folder. **Tombstones are not files** — counting them
+    /// would inflate the denominator the deletion guard divides by, which is
+    /// exactly the direction that makes the guard let a folder-wipe through.
+    pub fn count(&self, folder: FolderId) -> Result<u64> {
+        self.count_where(folder, |m| !m.is_deleted())
+    }
+
+    /// Deleted paths still remembered. See [`Index::sweep_tombstones`].
+    pub fn count_tombstones(&self, folder: FolderId) -> Result<u64> {
+        self.count_where(folder, |m| m.is_deleted())
+    }
+
+    fn count_where(&self, folder: FolderId, keep: impl Fn(&FileMeta) -> bool) -> Result<u64> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let start = folder.to_be_bytes().to_vec();
+        let mut n = 0u64;
+        let iter = match prefix_end(&start) {
+            Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        for row in iter {
+            let (_, v) = db_err!(row)?;
+            if keep(&FileMeta::decode(v.value())?) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Total size of the live files in a folder.
+    ///
+    /// A full range scan like [`Index::count`], so it belongs where that one
+    /// does — computed when something changes, not per panel request.
+    ///
+    /// Worth having because file counts alone hide the shape of a transfer: a
+    /// folder of a few large files moves gigabytes while its count sits still
+    /// for minutes, since a file exists only once its last block lands.
+    pub fn total_bytes(&self, folder: FolderId) -> Result<u64> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(FILES))?;
+        let start = folder.to_be_bytes().to_vec();
+        let mut total = 0u64;
+        let iter = match prefix_end(&start) {
+            Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+            None => db_err!(table.range(start.as_slice()..))?,
+        };
+        for row in iter {
+            let (_, v) = db_err!(row)?;
+            let meta = FileMeta::decode(v.value())?;
+            if !meta.is_deleted() {
+                total = total.saturating_add(meta.size);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Bytes the index occupies on disk.
+    pub fn size_on_disk(&self, path: &Path) -> u64 {
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Allocates the next scan generation for a folder and records it.
+    ///
+    /// Persisted rather than derived, so a scan started after a restart cannot
+    /// reuse a number an earlier scan already wrote.
+    pub fn next_generation(&self, folder: FolderId) -> Result<u64> {
+        let txn = db_err!(self.db.begin_write())?;
+        let next;
+        {
+            let mut state = db_err!(txn.open_table(STATE))?;
+            let key = gen_key(folder);
+            let cur = db_err!(state.get(key.as_slice()))?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            next = cur + 1;
+            db_err!(state.insert(key.as_slice(), next))?;
+        }
+        db_err!(txn.commit())?;
+        Ok(next)
+    }
+
+    /// The generation the last full scan used, without allocating a new one.
+    ///
+    /// An incremental update stamps entries with this rather than bumping it:
+    /// bumping would make every file the update did not touch look stale, and
+    /// the next sweep would delete the folder.
+    pub fn current_generation(&self, folder: FolderId) -> Result<u64> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(STATE))?;
+        Ok(db_err!(table.get(gen_key(folder).as_slice()))?
+            .map(|v| v.value())
+            .unwrap_or(0))
+    }
+
+    /// Stores an opaque watcher position for a folder.
+    ///
+    /// Save this **after** the changes it covers are in the index, never
+    /// before. Losing a position costs a rescan; advancing past unapplied
+    /// changes loses them silently — the same ordering rule the applier
+    /// follows, for the same reason.
+    pub fn set_watch_position(&self, folder: FolderId, pos: &[u8]) -> Result<()> {
+        let txn = db_err!(self.db.begin_write())?;
+        {
+            let mut state = db_err!(txn.open_table(STATE_BLOB))?;
+            db_err!(state.insert(watch_key(folder).as_slice(), pos))?;
+        }
+        db_err!(txn.commit())?;
+        Ok(())
+    }
+
+    pub fn watch_position(&self, folder: FolderId) -> Result<Option<Vec<u8>>> {
+        let txn = db_err!(self.db.begin_read())?;
+        let table = db_err!(txn.open_table(STATE_BLOB))?;
+        Ok(db_err!(table.get(watch_key(folder).as_slice()))?.map(|v| v.value().to_vec()))
+    }
+
+    /// Turns every entry a scan did not touch into a tombstone, and reports how
+    /// many.
+    ///
+    /// This is how deletions are found. The obvious alternative — remember every
+    /// path the walk saw and diff it against the index — is exactly the 398 MiB
+    /// that Phase 0 measured and this design exists to avoid (§3). Marking each
+    /// entry with the scan that last saw it turns the problem into a streaming
+    /// range scan at constant memory.
+    ///
+    /// **A tombstone, not a removal.** Removing the row leaves this peer looking
+    /// exactly like one that never had the file, and no peer can tell those
+    /// apart — so the deletion would never travel. `device` is bumped in the
+    /// path's vector, which is what makes the deletion win over the copies that
+    /// have not heard about it yet, and lose to an edit made concurrently.
+    ///
+    /// Stale paths are collected in bounded chunks and written in their own
+    /// transactions, so neither the scan nor the write holds the whole set.
+    ///
+    /// Only call this after a scan that completed. A scan interrupted halfway
+    /// would leave most of the folder stale, and sweeping then would delete
+    /// files that are still there.
+    pub fn sweep_stale(&self, folder: FolderId, generation: u64, device: PeerId) -> Result<u64> {
+        const CHUNK: usize = 10_000;
+        let now = now_ns();
+        let mut removed = 0u64;
+        let mut resume: Option<Vec<u8>> = None;
+
+        loop {
+            let mut stale: Vec<(String, Hash)> = Vec::new();
+            let mut last_key: Option<Vec<u8>> = None;
+            {
+                let txn = db_err!(self.db.begin_read())?;
+                let table = db_err!(txn.open_table(FILES))?;
+                let start = resume
+                    .clone()
+                    .unwrap_or_else(|| folder.to_be_bytes().to_vec());
+                let folder_prefix = folder.to_be_bytes().to_vec();
+                let iter = match prefix_end(&folder_prefix) {
+                    Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+                    None => db_err!(table.range(start.as_slice()..))?,
+                };
+                for row in iter {
+                    let (k, v) = db_err!(row)?;
+                    let key = k.value().to_vec();
+                    // `resume` is inclusive, so skip the row we stopped on.
+                    if resume.as_deref() == Some(key.as_slice()) {
+                        continue;
+                    }
+                    let meta = FileMeta::decode(v.value())?;
+                    // An existing tombstone is always "stale" — no scan will
+                    // ever see the file again. Re-tombstoning it would bump its
+                    // vector on every scan, so it would look freshly deleted
+                    // forever and never age out.
+                    if meta.generation < generation && !meta.is_deleted() {
+                        stale.push((
+                            String::from_utf8(key[8..].to_vec())
+                                .map_err(|_| Error::Corrupt("path is not utf-8"))?,
+                            meta.content_hash,
+                        ));
+                    }
+                    last_key = Some(key);
+                    if stale.len() >= CHUNK {
+                        break;
+                    }
+                }
+            }
+
+            if stale.is_empty() && last_key.is_none() {
+                break;
+            }
+            if !stale.is_empty() {
+                let mut ing = self.ingest()?;
+                for (p, was) in &stale {
+                    let mut vv = ing.get_version(folder, p)?;
+                    vv.bump(device);
+                    ing.tombstone(folder, p, now, generation, *was, &vv)?;
+                }
+                ing.commit()?;
+                removed += stale.len() as u64;
+            }
+            match last_key {
+                Some(k) => resume = Some(k),
+                None => break,
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Drops tombstones older than `before_ns`, for good.
+    ///
+    /// They cannot be kept forever — a folder that has churned for years would
+    /// carry a row for every file it ever held. The retention has to outlast the
+    /// longest a peer can plausibly be away, because a peer that reconnects
+    /// after the tombstone is gone will offer the file back as though it were
+    /// new. [`DEFAULT_TOMBSTONE_TTL`] picks that trade.
+    pub fn sweep_tombstones(&self, folder: FolderId, before_ns: i64) -> Result<u64> {
+        const CHUNK: usize = 10_000;
+        let mut removed = 0u64;
+
+        loop {
+            let mut expired: Vec<String> = Vec::new();
+            {
+                let txn = db_err!(self.db.begin_read())?;
+                let table = db_err!(txn.open_table(FILES))?;
+                let start = folder.to_be_bytes().to_vec();
+                let iter = match prefix_end(&start) {
+                    Some(end) => db_err!(table.range(start.as_slice()..end.as_slice()))?,
+                    None => db_err!(table.range(start.as_slice()..))?,
+                };
+                for row in iter {
+                    let (k, v) = db_err!(row)?;
+                    let meta = FileMeta::decode(v.value())?;
+                    if meta.is_deleted() && meta.mtime_ns < before_ns {
+                        expired.push(
+                            String::from_utf8(k.value()[8..].to_vec())
+                                .map_err(|_| Error::Corrupt("path is not utf-8"))?,
+                        );
+                    }
+                    if expired.len() >= CHUNK {
+                        break;
+                    }
+                }
+            }
+            if expired.is_empty() {
+                break;
+            }
+            let mut ing = self.ingest()?;
+            for p in &expired {
+                ing.remove(folder, p)?;
+            }
+            ing.commit()?;
+            removed += expired.len() as u64;
+        }
+        Ok(removed)
+    }
+
+    /// Reclaims space left behind by copy-on-write.
+    ///
+    /// redb never overwrites a page in place, so a bulk ingest leaves the file
+    /// far larger than the data in it — pages freed by one commit are only
+    /// reusable after the transactions that could still see them are gone.
+    /// Returns whether anything moved.
+    ///
+    /// This is not free and holds an exclusive lock, so it belongs after a bulk
+    /// scan rather than in the steady state.
+    pub fn compact(&mut self) -> Result<bool> {
+        db_err!(self.db.compact())
+    }
+}
+
+/// A write batch. Dropping it without committing discards everything, which is
+/// what makes an interrupted scan leave no partial state.
+pub struct Ingest {
+    txn: Option<redb::WriteTransaction>,
+    n: u64,
+}
+
+impl Ingest {
+    /// Reads through the batch's own transaction.
+    ///
+    /// The scanner needs one lookup per file to decide whether to rehash, and
+    /// going through [`Index::get`] would open a fresh read transaction each
+    /// time — measured at 22 µs, which is 44 seconds across a 2M-file corpus,
+    /// more than the scan it is supposed to be accelerating. Reusing the open
+    /// write transaction avoids that entirely.
+    pub fn get(&self, folder: FolderId, path: &str) -> Result<Option<FileMeta>> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let table = db_err!(txn.open_table(FILES))?;
+        let key = key_path(folder, path);
+        match db_err!(table.get(key.as_slice()))? {
+            Some(v) => Ok(Some(FileMeta::decode(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn put(&mut self, folder: FolderId, path: &str, meta: &FileMeta) -> Result<()> {
+        self.put_many(folder, std::slice::from_ref(&(path, *meta)))
+    }
+
+    /// A path's history, through this batch's own transaction.
+    pub fn get_version(&self, folder: FolderId, path: &str) -> Result<VersionVector> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let table = db_err!(txn.open_table(VERSIONS))?;
+        let key = key_path(folder, path);
+        Ok(match db_err!(table.get(key.as_slice()))? {
+            Some(v) => VersionVector::decode(v.value())
+                .ok_or(Error::Corrupt("version vector does not decode"))?,
+            None => VersionVector::new(),
+        })
+    }
+
+    /// Histories for a whole chunk through one table handle. See
+    /// [`Ingest::put_many`] for why opening once per chunk matters.
+    pub fn get_versions_many(
+        &self,
+        folder: FolderId,
+        paths: &[&str],
+    ) -> Result<Vec<VersionVector>> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let table = db_err!(txn.open_table(VERSIONS))?;
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let key = key_path(folder, p);
+            out.push(match db_err!(table.get(key.as_slice()))? {
+                Some(v) => VersionVector::decode(v.value())
+                    .ok_or(Error::Corrupt("version vector does not decode"))?,
+                None => VersionVector::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn put_version(&mut self, folder: FolderId, path: &str, vv: &VersionVector) -> Result<()> {
+        self.put_versions_many(folder, std::slice::from_ref(&(path, vv.clone())))
+    }
+
+    pub fn put_versions_many(
+        &mut self,
+        folder: FolderId,
+        items: &[(&str, VersionVector)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let mut table = db_err!(txn.open_table(VERSIONS))?;
+        for (path, vv) in items {
+            // An empty vector is the default, so storing it would be a row that
+            // says nothing. At 2M files that is the difference between a table
+            // and no table.
+            if vv.is_empty() {
+                db_err!(table.remove(key_path(folder, path).as_slice()))?;
+            } else {
+                db_err!(table.insert(key_path(folder, path).as_slice(), vv.encode().as_slice()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks a path deleted, keeping the row so the deletion can travel.
+    ///
+    /// The secondary tables are cleared as if it were removed — a tombstone has
+    /// no file id and no content — but the primary row and the version stay.
+    pub fn tombstone(
+        &mut self,
+        folder: FolderId,
+        path: &str,
+        at_ns: i64,
+        generation: u64,
+        was: Hash,
+        vv: &VersionVector,
+    ) -> Result<()> {
+        self.clear_secondary(folder, path)?;
+        let meta = FileMeta::tombstone(at_ns, generation, was);
+        {
+            let txn = self.txn.as_ref().expect("ingest already committed");
+            let mut files = db_err!(txn.open_table(FILES))?;
+            let encoded = meta.encode();
+            db_err!(files.insert(key_path(folder, path).as_slice(), encoded.as_slice()))?;
+        }
+        self.put_version(folder, path, vv)?;
+        self.n += 1;
+        Ok(())
+    }
+
+    /// Drops a path's rows in `byid` and `byhash`, leaving the primary alone.
+    fn clear_secondary(&mut self, folder: FolderId, path: &str) -> Result<()> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let old = {
+            let files = db_err!(txn.open_table(FILES))?;
+            match db_err!(files.get(key_path(folder, path).as_slice()))? {
+                Some(v) => Some(FileMeta::decode(v.value())?),
+                None => None,
+            }
+        };
+        if let Some(meta) = old {
+            if meta.file_id != 0 {
+                let mut byid = db_err!(txn.open_table(BYID))?;
+                db_err!(byid.remove(key_id(folder, meta.file_id).as_slice()))?;
+            }
+            let mut byhash = db_err!(txn.open_table(BYHASH))?;
+            db_err!(byhash.remove(key_hash(&meta.content_hash, folder, path).as_slice()))?;
+        }
+        Ok(())
+    }
+
+    /// Writes a whole chunk through one set of table handles.
+    ///
+    /// `open_table` is not free, and the per-file version pays for four of them
+    /// — three to write, one to read. Across a 1.67M-file scan that is 6.7
+    /// million table opens, which measured as most of the index's ~120 µs per
+    /// file. Opening once per chunk instead of once per file removes it.
+    pub fn put_many(&mut self, folder: FolderId, items: &[(&str, FileMeta)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        {
+            let mut files = db_err!(txn.open_table(FILES))?;
+            for (path, meta) in items {
+                let encoded = meta.encode();
+                db_err!(files.insert(key_path(folder, path).as_slice(), encoded.as_slice()))?;
+            }
+        }
+        {
+            let mut byid = db_err!(txn.open_table(BYID))?;
+            for (path, meta) in items {
+                if meta.file_id != 0 {
+                    db_err!(byid.insert(key_id(folder, meta.file_id).as_slice(), path.as_bytes()))?;
+                }
+            }
+        }
+        {
+            let mut byhash = db_err!(txn.open_table(BYHASH))?;
+            for (path, meta) in items {
+                db_err!(byhash.insert(key_hash(&meta.content_hash, folder, path).as_slice(), ()))?;
+            }
+        }
+        self.n += items.len() as u64;
+        Ok(())
+    }
+
+    /// Looks up a whole chunk through one table handle. See [`Ingest::put_many`].
+    pub fn get_many(&self, folder: FolderId, paths: &[&str]) -> Result<Vec<Option<FileMeta>>> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let table = db_err!(txn.open_table(FILES))?;
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let key = key_path(folder, p);
+            out.push(match db_err!(table.get(key.as_slice()))? {
+                Some(v) => Some(FileMeta::decode(v.value())?),
+                None => None,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn remove(&mut self, folder: FolderId, path: &str) -> Result<()> {
+        let txn = self.txn.as_ref().expect("ingest already committed");
+        let old = {
+            let mut files = db_err!(txn.open_table(FILES))?;
+            let key = key_path(folder, path);
+            let prev = db_err!(files.remove(key.as_slice()))?;
+            match prev {
+                Some(v) => Some(FileMeta::decode(v.value())?),
+                None => None,
+            }
+        };
+        if let Some(meta) = old {
+            if meta.file_id != 0 {
+                let mut byid = db_err!(txn.open_table(BYID))?;
+                db_err!(byid.remove(key_id(folder, meta.file_id).as_slice()))?;
+            }
+            let mut byhash = db_err!(txn.open_table(BYHASH))?;
+            db_err!(byhash.remove(key_hash(&meta.content_hash, folder, path).as_slice()))?;
+        }
+        {
+            let mut versions = db_err!(txn.open_table(VERSIONS))?;
+            db_err!(versions.remove(key_path(folder, path).as_slice()))?;
+        }
+        Ok(())
+    }
+
+    pub fn staged(&self) -> u64 {
+        self.n
+    }
+
+    /// Makes the batch visible and durable. This is the point the applier must
+    /// not reach until the files it describes are on stable storage.
+    pub fn commit(mut self) -> Result<u64> {
+        let txn = self.txn.take().expect("ingest already committed");
+        db_err!(txn.commit())?;
+        Ok(self.n)
+    }
+}

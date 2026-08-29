@@ -1,0 +1,14 @@
+# This project is edited on both Windows and macOS, so line endings are pinned
+# explicitly rather than left to each machine's core.autocrlf setting. Without
+# this, a checkout on the other platform can show every line of every file as
+# changed.
+
+# Normalise to LF in the repository and check out LF everywhere, including
+# Windows. Every editor and toolchain we use handles LF fine.
+* text=auto eol=lf
+
+# PowerShell is the exception: some hosts still expect CRLF.
+*.ps1 text eol=crlf
+
+*.zip binary
+*.png binary

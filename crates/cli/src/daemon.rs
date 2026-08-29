@@ -1,0 +1,1267 @@
+//! The long-running program: watch, connect, sync, repeat.
+//!
+//! Phase 3 milestone 3. Everything here is composition — the watcher keeps the
+//! index current, discovery finds paired peers, the hub runs sessions over
+//! QUIC — and the daemon is the loop that ties them together. There is
+//! deliberately no new mechanism in this file: anything clever enough to need a
+//! test belongs in the core, where it has one.
+//!
+//! # Kill-safety is the design, not a feature
+//!
+//! Every write the daemon makes is durable before it is recorded, the watch
+//! position is saved only after the changes it covers are in the index, and
+//! sessions are disposable by construction. Killing the process at any moment
+//! loses nothing — that is what two phases of crash testing were for, and no
+//! shutdown path may ever be *required* for it, because a path that is required
+//! is one whose absence is a data-loss bug.
+//!
+//! There is now a handler, and it changes none of that. It says goodbye to the
+//! peer and writes a last line to the log, both of which a hard kill cannot do
+//! and neither of which anything depends on. See [`syncapp_core::stop`].
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+
+use syncapp_core::fs::RealFs;
+use syncapp_core::hub::Hub;
+use syncapp_core::identity::Identity;
+use syncapp_core::index::{FolderId, Index};
+use syncapp_core::net::PeerId;
+use syncapp_core::net::discovery::Discovery;
+use syncapp_core::net::quic::QuicNode;
+use syncapp_core::scanner::{ScanEntry, Scanner};
+use syncapp_core::util::human_count;
+use syncapp_core::walk;
+use syncapp_core::watcher::Watcher;
+
+#[derive(Args)]
+pub struct DaemonArgs {
+    /// The folder to keep in sync.
+    #[arg(long)]
+    folder: PathBuf,
+    /// Devices allowed to connect and worth dialling: the full 64-hex id the
+    /// other machine's daemon prints at startup. Repeatable.
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+    /// UDP port. Fixed by default, deliberately: a random port per run means
+    /// every restart changes this machine's address, and peers keep dialling
+    /// the stale one out of their mDNS caches for minutes. Taken → falls back
+    /// to a free one.
+    #[arg(long, default_value_t = 22334)]
+    port: u16,
+    /// Where the device key and per-folder index live. Defaults to the OS data
+    /// directory — never inside the folder, and never in a temp dir a reboot
+    /// empties.
+    #[arg(long)]
+    state: Option<PathBuf>,
+    /// Folder id, agreed between peers at pairing. Both ends must use the same
+    /// one, because folders are named by id rather than by path — the same
+    /// folder is `D:\photos` here and `/Users/x/photos` there.
+    #[arg(long, default_value_t = 1)]
+    folder_id: FolderId,
+    /// Seconds between watcher polls.
+    #[arg(long, default_value_t = 2)]
+    interval: u64,
+    /// Port for the local web panel (127.0.0.1 only). Falls back to a free
+    /// port when taken, so two daemons on one machine both get a panel.
+    #[arg(long, default_value_t = 8384)]
+    ui_port: u16,
+    /// A peer's fixed address: `<64-hex-id>=<ip:port>`. Repeatable.
+    ///
+    /// Discovery is a convenience, not a requirement — and multicast is the
+    /// first thing a Wi-Fi access point or a VPN adapter quietly breaks. With
+    /// the UDP port fixed, an address written down once stays true.
+    #[arg(long = "addr")]
+    addrs: Vec<String>,
+    /// Minutes between full folder scans, which is what sweeps entries for
+    /// files that no longer exist. Configurable so the sweep can be observed
+    /// rather than taken on trust.
+    #[arg(long, default_value_t = 60)]
+    sweep_minutes: u64,
+    /// Serve this folder and never write to it: no incoming file is applied,
+    /// no incoming deletion is obeyed.
+    ///
+    /// For a folder that is a source — a working directory whose owner must be
+    /// able to trust that syncing it cannot change it. The deletion guard
+    /// bounds how much damage a mistaken deletion does; this removes the
+    /// possibility. Peers still fetch everything here, so the folder is
+    /// published rather than isolated.
+    ///
+    /// Both ends should not run with it, or neither ever receives anything.
+    #[arg(long, default_value_t = false)]
+    send_only: bool,
+    /// Stay up and answer, but never start a sync of your own.
+    ///
+    /// The resident half of "sync on a button": the daemon holds the index
+    /// warm, watches the folder, and accepts whatever a peer opens — but it
+    /// opens nothing itself, so nothing crosses the wire until someone asks.
+    /// A conversation still needs a listener, and this is how a machine can be
+    /// one without also being a synchroniser.
+    ///
+    /// Local changes are still indexed. They simply wait for the next run
+    /// rather than going out the moment they are noticed.
+    #[arg(long, default_value_t = false)]
+    listen_only: bool,
+    /// Sync once and exit, instead of staying up and watching.
+    ///
+    /// For running the thing on purpose rather than leaving it resident: it
+    /// indexes, reconciles, transfers, and quits once both folders agree and
+    /// the link has been quiet for a few seconds. Exit code 0 means the peers
+    /// converged; 1 means it gave up waiting.
+    ///
+    /// Nothing is lost by quitting early either way — a session is disposable
+    /// and the next run picks up from whatever is already on disk.
+    #[arg(long, default_value_t = false)]
+    once: bool,
+    /// How long `--once` waits for a peer that never answers, in seconds.
+    #[arg(long, default_value_t = 600)]
+    once_timeout: u64,
+    /// Apply deletions the guard would hold, for this run only.
+    ///
+    /// The escape hatch for a deliberate mass deletion: restart with this flag,
+    /// let it apply, restart without. Not a config — a human decision made at
+    /// the moment it is needed, which is exactly what the guard exists to ask
+    /// for.
+    #[arg(long, default_value_t = false)]
+    force_deletions: bool,
+}
+
+/// The OS-appropriate place for state. A temp dir — the default elsewhere in
+/// this CLI — would hand a daemon amnesia on every reboot: new device id, so
+/// every pairing breaks, and a fresh index, so every start is a full rescan.
+pub fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(base) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(base).join("syncapp");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("syncapp");
+        }
+    }
+    std::env::temp_dir().join("syncapp-state")
+}
+
+/// One state subdirectory per synced folder, keyed by the folder's path so two
+/// folders never share an index file.
+fn folder_state(state: &Path, folder: &Path) -> PathBuf {
+    let canon = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    // The core re-exports nothing hash-shaped, and pulling blake3 into the CLI
+    // for a directory name would be overkill: FNV-1a is plenty to keep two
+    // folder paths from sharing a state directory.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canon.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    state.join(format!("{h:016x}"))
+}
+
+/// The platform's change feed, warm-started from the saved position when the
+/// journal still has it.
+///
+/// Returns the watcher and whether a full scan is needed anyway — true on first
+/// run, and true when the saved position has been overwritten (a journal wrap,
+/// a dropped FSEvents history).
+fn start_watcher(root: &Path, saved: Option<Vec<u8>>) -> Result<(Box<dyn Watcher>, bool)> {
+    #[cfg(windows)]
+    {
+        use syncapp_core::watcher::usn::UsnWatcher;
+        if let Some(pos) = &saved
+            && UsnWatcher::position_is_usable(root, pos).unwrap_or(false)
+        {
+            return Ok((Box::new(UsnWatcher::resume(root, pos)?), false));
+        }
+        Ok((Box::new(UsnWatcher::new(root)?), true))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use syncapp_core::watcher::fsevents::FsEventsWatcher;
+        if let Some(pos) = &saved {
+            return Ok((Box::new(FsEventsWatcher::resume(root, pos)?), false));
+        }
+        return Ok((Box::new(FsEventsWatcher::new(root)?), true));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (root, saved);
+        bail!("no change feed on this platform; only Windows and macOS are supported");
+    }
+}
+
+pub fn run(a: DaemonArgs) -> Result<()> {
+    if !a.folder.is_dir() {
+        bail!("not a directory: {}", a.folder.display());
+    }
+    let root = a.folder.clone();
+    let folder = a.folder_id;
+    let fs = RealFs::new();
+
+    // ---- identity and peers ------------------------------------------------
+    let state = a.state.clone().unwrap_or_else(default_state_dir);
+    std::fs::create_dir_all(&state).with_context(|| format!("creating {}", state.display()))?;
+    let me = Identity::load_or_create(&state.join("device.key"))
+        .map_err(|e| anyhow::anyhow!("device key: {e}"))?;
+
+    // Paired devices come from the store — written by `syncapp pair`, editable
+    // by hand — with --peer as a per-run addition on top.
+    let store = syncapp_core::pairing::PeerStore::new(&state);
+    let mut names: HashMap<PeerId, String> = HashMap::new();
+    let mut paired: Vec<PeerId> = Vec::new();
+    for (id, name) in store.load().map_err(|e| anyhow::anyhow!("{e}"))? {
+        names.insert(id, name);
+        paired.push(id);
+    }
+    for p in &a.peers {
+        let id = PeerId::from_hex(p)
+            .with_context(|| format!("not a device id (need 64 hex chars): {p}"))?;
+        if !paired.contains(&id) {
+            paired.push(id);
+        }
+    }
+
+    println!("  this device   {}", me.id().to_hex());
+    println!("  folder        {} (id {folder})", root.display());
+    println!(
+        "  paired        {} device(s), from {}",
+        paired.len(),
+        store.path().display()
+    );
+
+    // The panel comes up before the first scan, so a long scan is something a
+    // human can watch rather than a silent gap.
+    let status = Arc::new(Mutex::new(crate::panel::Status {
+        device_id: me.id().to_hex(),
+        device_name: syncapp_core::pairing::device_name(),
+        folder: root.display().to_string(),
+        folder_id: folder,
+        state: "scanning".into(),
+        // The asked-for port, so the panel can answer "which port?" during the
+        // first scan; overwritten below with the one actually bound.
+        port: a.port,
+        started: crate::panel::now_unix(),
+        ..Default::default()
+    }));
+    // A fresh random value per run, from the system source. It guards the one
+    // route that does something (GUI-PLAN §4) and is baked into the page the
+    // daemon serves, so the button works with no ceremony while a request
+    // from anywhere else cannot guess it. Generating a whole identity for 32
+    // random bytes is wasteful and still beats adding a dependency for it.
+    let ui_token = Identity::generate().id().to_hex();
+    match crate::panel::serve(Arc::clone(&status), a.ui_port, ui_token) {
+        Ok(port) => println!("  panel         http://127.0.0.1:{port}"),
+        Err(e) => println!("  panel         failed to start: {e}"),
+    }
+    if paired.is_empty() {
+        println!();
+        println!("  No peers. The daemon will index and watch, but nobody may connect");
+        println!("  and nothing will be dialled. Run `syncapp pair` here and");
+        println!("  `syncapp pair --with <this id>` on the other machine first.");
+    }
+
+    // ---- index, and the sweeps that run at every start ---------------------
+    let fstate = folder_state(&state, &root);
+    std::fs::create_dir_all(&fstate)?;
+    let index = Index::open_default(&fstate.join("index.redb"))
+        .map_err(|e| anyhow::anyhow!("opening index: {e}"))?;
+
+    let ttl = syncapp_core::index::DEFAULT_TOMBSTONE_TTL;
+    let cutoff = syncapp_core::index::now_ns() - ttl.as_nanos() as i64;
+    let expired = index
+        .sweep_tombstones(folder, cutoff)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if expired > 0 {
+        println!(
+            "  tombstones    {} older than {} days dropped",
+            expired,
+            ttl.as_secs() / 86_400
+        );
+    }
+    // Rows the change feed let in before it learned to skip the control
+    // directory. Removed outright rather than tombstoned, because they were
+    // never a legitimate part of the folder and a tombstone would announce a
+    // deletion the peer would apply to its own quarantine. Runs every start: it
+    // is a prefix scan over a range that should be empty, and cheap when it is.
+    let stray = index
+        .forget_prefix(folder, &format!("{}/", syncapp_core::CONTROL_DIR))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if stray > 0 {
+        println!(
+            "  cleaned       {} stray entries under {}",
+            human_count(stray),
+            syncapp_core::CONTROL_DIR
+        );
+    }
+
+    let trash = syncapp_core::safety::Trash::new(&root);
+    if let Ok(st) = trash.sweep(&fs)
+        && st.expired + st.over_cap > 0
+    {
+        println!(
+            "  trash         {} expired entries removed",
+            st.expired + st.over_cap
+        );
+    }
+
+    // ---- watcher first, then scan: nothing between them is missed ----------
+    let saved = index
+        .watch_position(folder)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let had_position = saved.is_some();
+    let (mut watcher, must_scan) = start_watcher(&root, saved)?;
+
+    if must_scan {
+        if had_position {
+            println!("  journal       position no longer usable; rescanning");
+        }
+        let t = Instant::now();
+        let st = Scanner::new(&index, folder)
+            .device(me.id())
+            .scan(walk::walk(&root, 0), |e| walk::hash_file(&root, e))
+            .map_err(|e| anyhow::anyhow!("scanning: {e}"))?;
+        println!(
+            "  scanned       {} files, {} hashed, {} tombstoned  ({:.1} s)",
+            human_count(st.seen),
+            human_count(st.hashed),
+            human_count(st.deleted),
+            t.elapsed().as_secs_f64()
+        );
+    } else {
+        println!(
+            "  warm start    {} files indexed, replaying the journal instead of walking",
+            human_count(index.count(folder).map_err(|e| anyhow::anyhow!("{e}"))?)
+        );
+    }
+    index
+        .set_watch_position(folder, &watcher.position())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    {
+        let mut st = status.lock().unwrap();
+        st.state = "watching".into();
+        st.files = index.count(folder).unwrap_or(0);
+        st.bytes = index.total_bytes(folder).unwrap_or(0);
+        st.tombstones = index.count_tombstones(folder).unwrap_or(0);
+        let files = st.files;
+        st.event(format!("индекс готов: {} файлов", human_count(files)));
+    }
+
+    // ---- network ------------------------------------------------------------
+    // Closed by default; exactly the paired devices may connect. The fixed
+    // port keeps this machine's address stable across restarts; the fallback
+    // keeps two daemons on one machine (every test setup) from fighting.
+    let node = QuicNode::bind(&me, format!("0.0.0.0:{}", a.port).parse()?)
+        .or_else(|_| QuicNode::bind(&me, "0.0.0.0:0".parse().unwrap()))
+        .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    for p in &paired {
+        node.allow(*p);
+    }
+    // Best effort and bounded: see `stop`'s module docs for why it may never
+    // become more than that. Armed as soon as there is a connection worth
+    // closing, and before the first session can open one.
+    let bye = node.goodbye_handle();
+    syncapp_core::stop::on_shutdown(move || {
+        bye.send(b"shutting down");
+        // `close` only queues the frame; without a moment for the endpoint to
+        // put it on the wire the peer learns nothing and waits out its idle
+        // timeout as before. Short on purpose — the system is already counting,
+        // and being late is worse than being terse.
+        std::thread::sleep(Duration::from_millis(200));
+        println!("  stopped       told the peer and left");
+    });
+
+    let port = node.local_addr().port();
+    // The panel offers this as the default port for an address typed by hand,
+    // so it has to be the port that was bound, not the one that was asked for.
+    status.lock().unwrap().port = port;
+    let discovery = Discovery::start(me.id(), port).map_err(|e| anyhow::anyhow!("mDNS: {e}"))?;
+    println!("  listening     UDP {port}, advertising over mDNS");
+    println!();
+    println!("  running — Ctrl+C to stop; every applied change is already durable");
+    println!();
+
+    // ---- the loop ------------------------------------------------------------
+    let mut hub = Hub::new(&fs, &index, folder, &root);
+    if a.send_only {
+        hub = hub.send_only();
+        println!("  SEND-ONLY     serving this folder; nothing from a peer is applied to it");
+        status
+            .lock()
+            .unwrap()
+            .event("режим «только отдавать»: папка не изменяется пиром");
+    }
+    if a.force_deletions {
+        hub = hub.deletion_guard(syncapp_core::safety::DeletionGuard::disabled());
+        println!("  DELETIONS     guard disabled for this run (--force-deletions)");
+        status
+            .lock()
+            .unwrap()
+            .event("тормоз удалений отключён на этот запуск (--force-deletions)");
+    }
+    let poll_every = Duration::from_secs(a.interval.max(1));
+    let mut last_poll = Instant::now() - poll_every;
+    // Peers owed a sync: something changed since we last opened a session to
+    // them, or we have never opened one. Cleared only when the session was
+    // actually started, so a peer that is offline stays owed.
+    let mut owed: HashSet<PeerId> = paired.iter().copied().collect();
+    let mut addresses: HashMap<PeerId, std::net::SocketAddr> = HashMap::new();
+    // Peers whose address a human gave — `--addr` or the panel. Discovery does
+    // not touch these. See the discovery loop for why.
+    let mut pinned: HashSet<PeerId> = HashSet::new();
+    // Peers a person asked for a session with, by pressing the panel's button.
+    // Kept apart from `owed` because `--listen-only` drops ordinary debts every
+    // poll, and a request has to outlive that: the dialer election below makes
+    // the larger of the two ids wait a few seconds before calling, and a debt
+    // cleared each poll never survives the wait. On this pair that was the
+    // whole Windows-side button — it answered "ok" and never dialled.
+    let mut requested: HashSet<PeerId> = HashSet::new();
+    // When each peer's last check produced an answer. The answer itself lives in
+    // the session stats; only the clock reading has to be kept here, and it
+    // matters because a folder something is writing to makes an audit true at a
+    // moment rather than in general.
+    let mut audited_at: HashMap<PeerId, u64> = HashMap::new();
+    // Which subfolder the outstanding sync request named; empty is everything.
+    let mut sync_scope = String::new();
+
+    // Manual addresses first, so a dead multicast domain cannot strand two
+    // machines that can perfectly well reach each other. mDNS may still update
+    // these later; since replies ride the incoming connection, one good
+    // address in either direction carries both.
+    for spec in &a.addrs {
+        let (hex, addr) = spec
+            .split_once('=')
+            .with_context(|| format!("--addr wants <id>=<ip:port>, got: {spec}"))?;
+        let id =
+            PeerId::from_hex(hex).with_context(|| format!("not a device id in --addr: {hex}"))?;
+        let addr: std::net::SocketAddr = addr
+            .parse()
+            .with_context(|| format!("not an address in --addr: {addr}"))?;
+        node.add_peer(id, addr);
+        addresses.insert(id, addr);
+        pinned.insert(id);
+        println!("  peer          {} at {addr} (задано вручную)", id.short());
+        status.lock().unwrap().event(format!(
+            "{}: адрес задан вручную ({addr})",
+            peer_label(&names, &id)
+        ));
+    }
+    // Stall detection, per peer: frames moved, bytes moved, and when either of
+    // them last changed. A session pinned to a peer that restarted waits
+    // forever otherwise — "leave the active session to finish" is only sound
+    // when it can finish.
+    let mut progress: HashMap<PeerId, (u64, u64, Instant)> = HashMap::new();
+    // Consecutive deaf stalls per peer. The first one abandons only the
+    // session: a slow first handshake can complete *just* as the timeout
+    // fires, and killing the connection then throws away the reply that was
+    // already in flight — measured live as the peer answering 300 ms before
+    // the axe fell. The connection dies on the second strike.
+    let mut strikes: HashMap<PeerId, u32> = HashMap::new();
+    let mut rescans = 0u32;
+    // `--once` bookkeeping. `once_talked` guards against the empty-run trap:
+    // a fresh process is idle and owes nobody for the first moment of its life,
+    // which without this would count as "converged" and exit before saying a
+    // word to anyone.
+    let started_at = Instant::now();
+    let once_deadline = Duration::from_secs(a.once_timeout.max(10));
+    let mut once_quiet_since: Option<Instant> = None;
+    let mut once_talked = false;
+    /// How long everything has to stay quiet before `--once` calls it finished.
+    const ONCE_QUIET: Duration = Duration::from_secs(12);
+
+    // A rescan the watcher asked for while a transfer was in flight. Run once
+    // the peers go quiet, so it re-reads the folder once instead of on every
+    // poll of a receive that is still going.
+    let mut rescan_deferred = false;
+    // A full scan sweeps; an incremental update never does. Without this the
+    // index keeps an entry for every file whose deletion the change feed did
+    // not surface - measured live at 360 phantoms in a 22,280-file folder,
+    // both machines agreeing with each other and neither with its own disk.
+    // That is precisely the invariant Phase 1 rests on ("the index never
+    // claims what it cannot prove"), so it gets a periodic re-proof. Phase 0
+    // measured a cold pass at ~6 minutes for 1.67M files; hourly is cheap
+    // against that and bounds how long a phantom can live.
+    let mut last_sweep = Instant::now();
+    let sweep_every = Duration::from_secs(a.sweep_minutes.max(1) * 60);
+    // When each peer first became owed a sync, for the dialer election below.
+    let mut owed_since: HashMap<PeerId, Instant> = HashMap::new();
+    /// How long the larger id waits for the smaller one to dial first.
+    const DIAL_GRACE: Duration = Duration::from_secs(6);
+    // Two timeouts, split by one question: has this session heard *anything*?
+    //
+    // A session that has received frames is talking to someone real; silence
+    // then means busy — a peer writing a huge batch durably goes quiet on the
+    // wire while it works, and 30 s was measured live to abandon sessions that
+    // were merely mid-digestion. Those get two minutes.
+    //
+    // A session that has never received a single frame is talking to nobody:
+    // the dial died, the connection is a corpse, the peer restarted. Waiting
+    // two minutes to conclude that was the single most user-visible stall in
+    // the whole system. Ten seconds is generous for a first reply on a LAN.
+    //
+    // Both timeouts ask "has anything moved", and **bytes count as movement,
+    // not just frames**. A wave of blocks enters the send buffer in one go and
+    // leaves over the following minutes; the peer asks for the next wave only
+    // as it arrives, so a healthy transfer on a slow link produces no frames at
+    // all for longer than either timeout. Measured live on a 13 Mbit/s link: a
+    // session was abandoned as dead while 9 MB crossed it in the same 45
+    // seconds, and the sweep cost the completed reconciliation of 112 000
+    // files each time it fired. Raising the numbers was the previous answer to
+    // this (30 s became 120 s) and it only moves the link speed at which the
+    // same thing happens — the unit was wrong, not the value.
+    const STALL_BUSY: Duration = Duration::from_secs(120);
+    const STALL_DEAF: Duration = Duration::from_secs(10);
+    /// What the panel shows as the current speed, per peer.
+    ///
+    /// Reads the transport's byte counter, so it is the same figure whichever
+    /// direction the files are going and whichever machine is asked — the side
+    /// that is only serving has no `bytes_received` of its own, but its link is
+    /// working just as hard.
+    struct Rate {
+        last: u64,
+        at: Instant,
+        /// Smoothed, because a raw delta over one sample swings wildly: waves
+        /// of blocks arrive in bursts and the number would be unreadable.
+        bps: f64,
+        /// Set when a sample showed nothing moving, so "idle" reads as idle
+        /// rather than as the last speed seen before the transfer finished.
+        idle: bool,
+    }
+
+    impl Rate {
+        /// Folds one reading in, at most once per second — shorter gaps make the
+        /// delta mostly rounding error.
+        fn sample(&mut self, bytes: u64, now: Instant) {
+            let secs = now.duration_since(self.at).as_secs_f64();
+            if secs < 1.0 {
+                return;
+            }
+            // A counter that went backwards is a new connection, not negative
+            // traffic.
+            let delta = bytes.saturating_sub(self.last) as f64;
+            let instant = delta / secs;
+            self.bps = if self.bps == 0.0 {
+                instant
+            } else {
+                0.5 * instant + 0.5 * self.bps
+            };
+            self.idle = delta < 4096.0;
+            self.last = bytes;
+            self.at = now;
+        }
+
+        fn per_second(&self) -> Option<u64> {
+            if self.idle || self.bps < 1024.0 {
+                None
+            } else {
+                Some(self.bps as u64)
+            }
+        }
+    }
+
+    let mut rates: HashMap<PeerId, Rate> = HashMap::new();
+    /// How many bytes have to cross before the link counts as working.
+    ///
+    /// Above what a stalled connection produces in a stall window — keep-alives
+    /// every five seconds and the occasional retransmission come to a few
+    /// kilobytes in two minutes — and far below what any real transfer moves in
+    /// the same time, which is megabytes even on a bad link.
+    const LIVE_BYTES: u64 = 64 * 1024;
+
+    loop {
+        // 1. The folder: apply whatever the watcher saw, then owe everyone.
+        if last_poll.elapsed() >= poll_every {
+            last_poll = Instant::now();
+            let t = Instant::now();
+            match watcher.poll() {
+                // A lost feed during a transfer is deferred, not obeyed.
+                //
+                // A rescan is not a listing: it re-reads and re-hashes every
+                // file in the folder. That is the honest recovery when changes
+                // arrived from outside and the feed cannot say which — but
+                // while a session is receiving, the only thing writing here is
+                // this daemon, and every file it writes it has already
+                // recorded. So the pass re-reads what it just wrote.
+                //
+                // Worse, it feeds itself: a receiver at a thousand files a
+                // second overruns FSEvents' buffer, the rescan starts, more
+                // files land during it, and the buffer overruns again.
+                // Measured on the Mac at 121 000 files: a full re-hash every
+                // seven seconds, 28% of a core, against a folder heading for
+                // 1.7 million.
+                //
+                // Deferred rather than dropped — the flag is honoured once the
+                // transfer is over, and the hourly index-against-disk sweep is
+                // the backstop either way.
+                Ok(changes) if changes.needs_rescan && paired.iter().any(|p| hub.is_active(p)) => {
+                    if !rescan_deferred {
+                        rescan_deferred = true;
+                        status
+                            .lock()
+                            .unwrap()
+                            .event("журнал потерян — пересканирую после передачи".to_string());
+                    }
+                }
+                Ok(changes) if !changes.is_empty() => {
+                    let rescan = changes.needs_rescan;
+                    let n = apply_changes(&index, folder, &root, me.id(), changes)?;
+                    index
+                        .set_watch_position(folder, &watcher.position())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if n > 0 {
+                        println!("  changed       {} entries updated", human_count(n));
+                        owed.extend(paired.iter().copied());
+                        let mut st = status.lock().unwrap();
+                        st.files = index.count(folder).unwrap_or(0);
+                        st.bytes = index.total_bytes(folder).unwrap_or(0);
+                        st.tombstones = index.count_tombstones(folder).unwrap_or(0);
+                        st.event(format!("{} изменений в папке", human_count(n)));
+                        if rescan {
+                            // Once is recovery; every poll is a broken feed
+                            // burning the CPU. Either way it must be visible.
+                            st.event("журнал потерян — полное пересканирование".to_string());
+                            rescans += 1;
+                            if rescans >= 3 {
+                                let w = "журнал изменений теряется раз за разом — \
+                                         каждое сканирование папки идёт с нуля"
+                                    .to_string();
+                                if !st.warnings.contains(&w) {
+                                    st.warnings.push(w);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Nothing from the watcher. If a rescan was put off while a
+                // transfer ran, this is the moment it was waiting for.
+                Ok(_) if rescan_deferred && !paired.iter().any(|p| hub.is_active(p)) => {
+                    rescan_deferred = false;
+                    let t = Instant::now();
+                    let st = Scanner::new(&index, folder)
+                        .device(me.id())
+                        .scan(walk::walk(&root, 0), |e| walk::hash_file(&root, e))
+                        .map_err(|e| anyhow::anyhow!("rescanning: {e}"))?;
+                    index
+                        .set_watch_position(folder, &watcher.position())
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    println!(
+                        "  rescanned     {} files after the transfer ({:.1} s)",
+                        human_count(st.seen),
+                        t.elapsed().as_secs_f64()
+                    );
+                    let mut sp = status.lock().unwrap();
+                    sp.files = index.count(folder).unwrap_or(0);
+                    sp.bytes = index.total_bytes(folder).unwrap_or(0);
+                    sp.tombstones = index.count_tombstones(folder).unwrap_or(0);
+                    sp.event(format!(
+                        "пересканировано после передачи: {} файлов",
+                        human_count(st.seen)
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // A watcher that errors means local changes are invisible:
+                    // this machine's edits reach nobody. A line in a terminal
+                    // scrollback is not enough for that.
+                    println!("  watcher       {e}");
+                    let mut st = status.lock().unwrap();
+                    st.event(format!("наблюдатель: {e}"));
+                    let w =
+                        format!("наблюдатель падает: {e} — локальные изменения НЕ отслеживаются");
+                    if !st.warnings.contains(&w) {
+                        st.warnings.push(w);
+                    }
+                }
+            }
+            let ms = t.elapsed().as_millis() as u64;
+            {
+                let mut st = status.lock().unwrap();
+                st.watch_ms = ms;
+                if ms > 2_000 {
+                    st.event(format!(
+                        "опрос наблюдателя занял {:.1} с — вероятно, хэширую большие файлы",
+                        ms as f64 / 1000.0
+                    ));
+                }
+            }
+        }
+
+        // 2. Discovery: learn addresses; a newly seen paired peer is owed.
+        for (id, addr) in discovery.peers() {
+            if !paired.contains(&id) {
+                continue;
+            }
+            // A human typed this one — leave it alone. mDNS answers per
+            // *device*, and a machine running two daemons advertises one of
+            // them: the record then repoints the other folder's peer at the
+            // wrong port every few seconds. Worse, an ephemeral port from some
+            // short-lived `syncapp pair` run lingers in the cache and gets
+            // dialled instead. Discovery is the convenience; a typed address is
+            // a decision, and it outranks the guess.
+            if pinned.contains(&id) {
+                continue;
+            }
+            node.add_peer(id, addr);
+            if addresses.insert(id, addr) != Some(addr) {
+                println!("  peer          {} at {addr}", id.short());
+                owed.insert(id);
+                status.lock().unwrap().event(format!(
+                    "{} найден в сети ({addr})",
+                    peer_label(&names, &id)
+                ));
+            }
+        }
+
+        // 2a. Periodically re-prove the index against the disk.
+        if last_sweep.elapsed() >= sweep_every {
+            last_sweep = Instant::now();
+            let before = index.count(folder).unwrap_or(0);
+            match Scanner::new(&index, folder)
+                .device(me.id())
+                .scan(walk::walk(&root, 0), |e| walk::hash_file(&root, e))
+            {
+                Ok(st) => {
+                    let after = index.count(folder).unwrap_or(0);
+                    if st.deleted > 0 || after != before {
+                        println!("  swept         {} stale entries", human_count(st.deleted));
+                        owed.extend(paired.iter().copied());
+                        let mut sp = status.lock().unwrap();
+                        sp.files = after;
+                        sp.tombstones = index.count_tombstones(folder).unwrap_or(0);
+                        sp.event(format!(
+                            "сверка с диском: убрано {} записей о несуществующих файлах",
+                            human_count(st.deleted)
+                        ));
+                    }
+                }
+                Err(e) => println!("  sweep         {e}"),
+            }
+        }
+
+        // 2b. A session that moves no frames for STALL is dead — the peer
+        // restarted or the address changed under it. Abandon and re-owe.
+        for peer in &paired {
+            // Before the liveness check below, which skips idle peers: a link
+            // that just went quiet has to be *seen* going quiet, or the panel
+            // keeps showing the speed of a transfer that finished.
+            let bytes = node.bytes_moved(peer).unwrap_or(0);
+            rates
+                .entry(*peer)
+                .or_insert_with(|| Rate {
+                    last: bytes,
+                    at: Instant::now(),
+                    bps: 0.0,
+                    idle: true,
+                })
+                .sample(bytes, Instant::now());
+
+            if !hub.is_active(peer) {
+                progress.remove(peer);
+                continue;
+            }
+            let t = hub.peer_totals(peer);
+            let frames = t.frames_in + t.frames_out;
+            // The live session, not the totals: "has it heard anything" is a
+            // question about this conversation, not the peer's history.
+            let deaf = hub.session_stats(peer).is_some_and(|s| s.frames_in == 0);
+            let stall = if deaf { STALL_DEAF } else { STALL_BUSY };
+            let entry = progress
+                .entry(*peer)
+                .or_insert((frames, bytes, Instant::now()));
+            // Bytes count as progress only in quantity. Keep-alives and the
+            // retransmissions of a connection going nowhere also move the
+            // counter, and treating any change as life meant a session that had
+            // genuinely died stayed "active" indefinitely — measured live at
+            // twelve minutes and counting, with 236 write timeouts behind it and
+            // not one frame in either direction. A real transfer moves this much
+            // in a fraction of a second even on a slow link; an idle connection
+            // needs hours.
+            let moved_bytes = bytes.saturating_sub(entry.1) >= LIVE_BYTES
+                // A new connection resets the counter, and that is a fact worth
+                // treating as life rather than as silence.
+                || bytes < entry.1;
+            if frames > entry.0 || moved_bytes {
+                *entry = (frames, bytes, Instant::now());
+                strikes.remove(peer);
+            } else if entry.2.elapsed() >= stall {
+                hub.abandon(peer);
+                let n = strikes.entry(*peer).and_modify(|n| *n += 1).or_insert(1);
+                if *n >= 2 {
+                    // Two silent sessions in a row: the connection itself is
+                    // the likelier corpse. One was not enough to conclude that
+                    // — a slow first handshake completes right as the first
+                    // timeout fires, and axing the connection then discards
+                    // the reply already in flight.
+                    node.forget(*peer);
+                }
+                owed.insert(*peer);
+                progress.remove(peer);
+                println!(
+                    "  stalled       {} — session abandoned, retrying",
+                    peer.short()
+                );
+                status.lock().unwrap().event(format!(
+                    "{}: сессия зависла без ответа, открываю новую",
+                    peer_label(&names, peer)
+                ));
+            }
+        }
+
+        // 3. Open sessions to whoever is owed one and reachable.
+        //
+        // Unless this daemon is only here to listen: then debts are dropped
+        // rather than acted on, and the folder waits for a peer to call.
+        if a.listen_only {
+            owed.retain(|p| requested.contains(p));
+        }
+        // ...unless the panel's button was pressed, which is a person saying
+        // "now". One press owes every paired peer one session; the flag is
+        // cleared here so it means once rather than from now on.
+        {
+            let mut st = status.lock().unwrap();
+            // An address typed into the panel. Applied exactly like `--addr`,
+            // because it is the same thing arriving later: discovery cannot
+            // see the peer, so a human says where it is.
+            if let Some((peer_hex, addr_text)) = st.set_addr.take()
+                && let Some(id) = PeerId::from_hex(&peer_hex)
+                && let Ok(addr) = addr_text.parse::<std::net::SocketAddr>()
+                && paired.contains(&id)
+            {
+                node.add_peer(id, addr);
+                addresses.insert(id, addr);
+                pinned.insert(id);
+                println!(
+                    "  peer          {} at {addr} (задано через панель)",
+                    id.short()
+                );
+                // A fresh address is only useful if something dials it.
+                owed.insert(id);
+            }
+            // A check, not a sync: one summary each way, nothing moved. Dialled
+            // straight rather than through `owed`, because the dialer election
+            // exists to stop two syncs colliding and this is neither long nor
+            // capable of colliding with anything.
+            if st.audit_requested {
+                st.audit_requested = false;
+                let scope = std::mem::take(&mut st.requested_scope);
+                drop(st);
+                for id in paired.iter().filter(|p| addresses.contains_key(p)) {
+                    if hub.is_active(id) {
+                        continue;
+                    }
+                    match hub.audit_with_in(&node, *id, &scope) {
+                        Ok(()) => {
+                            audited_at.insert(*id, crate::panel::now_unix());
+                        }
+                        Err(e) => {
+                            println!("  check         {} failed to start: {e}", id.short())
+                        }
+                    }
+                }
+                st = status.lock().unwrap();
+            }
+            if st.sync_requested {
+                st.sync_requested = false;
+                // Handed over in the same breath it is taken, so the page never
+                // sees a moment where neither flag is set and reads it as done.
+                st.pending = true;
+                // A sync aimed at one subfolder, which the dial below has to
+                // know about. Kept beside the debt rather than inside it: the
+                // debt is per peer and the scope is per request.
+                sync_scope = std::mem::take(&mut st.requested_scope);
+                drop(st);
+                owed.extend(paired.iter().copied());
+                requested.extend(paired.iter().copied());
+            }
+        }
+        owed.retain(|peer| {
+            if !addresses.contains_key(peer) {
+                return true; // still owed, not yet reachable
+            }
+            // Only one side dials, decided by comparing ids - the same answer
+            // on both machines, with no negotiation. Two peers dialling at the
+            // same instant produce two conversations for one peer pair, and a
+            // hub keyed by peer feeds both into one session: two greetings, two
+            // interleaved reconciliations, and a state machine waiting for a
+            // reply the other side already gave in the other conversation.
+            // Measured live as both machines stuck in "waiting for an answer"
+            // while frames flowed freely.
+            //
+            // The larger id still dials after a grace period, or a peer whose
+            // partner has nothing to send would wait forever.
+            if me.id() > *peer {
+                let waited = owed_since
+                    .entry(*peer)
+                    .or_insert_with(Instant::now)
+                    .elapsed();
+                if waited < DIAL_GRACE {
+                    return true;
+                }
+            }
+            // An active session is left to finish, and the debt stays. Starting
+            // a fresh one here restarts reconciliation — and since the watcher
+            // fires on every batch the session itself writes, a receiver would
+            // replace its own download every poll and crawl instead of sync.
+            if hub.is_active(peer) {
+                return true;
+            }
+            match hub.sync_with_in(&node, *peer, &sync_scope) {
+                Ok(()) => {
+                    owed_since.remove(peer);
+                    // The button meant one session, and this is it.
+                    requested.remove(peer);
+                    false
+                }
+                Err(e) => {
+                    println!("  sync          {} failed to start: {e}", peer.short());
+                    true
+                }
+            }
+        });
+
+        // 4. Answer everything that arrived.
+        let t_net = Instant::now();
+        match hub.pump(&node) {
+            // Any frame at all means a peer is really there, which is what
+            // `--once` needs before it is allowed to call silence success.
+            Ok(n) if n > 0 => once_talked = true,
+            Ok(_) => {}
+            Err(e) => println!("  network       {e}"),
+        }
+        {
+            let ms = t_net.elapsed().as_millis() as u64;
+            let mut st = status.lock().unwrap();
+            st.net_ms = ms;
+            if ms > 2_000 {
+                st.event(format!(
+                    "обработка входящих заняла {:.1} с — пишу принятую пачку на диск",
+                    ms as f64 / 1000.0
+                ));
+            }
+        }
+        for (peer, reason) in hub.drain_held() {
+            println!();
+            println!(
+                "  HELD          {} asked for deletions that look like an accident:",
+                peer.short()
+            );
+            println!("                {reason}");
+            println!("                Nothing was deleted. If this is intended, re-run the");
+            println!("                daemon with a looser guard once that flag exists;");
+            println!("                otherwise check that peer's folder.");
+            println!();
+            let mut st = status.lock().unwrap();
+            let label = peer_label(&names, &peer);
+            // Every retry session re-detects the same hold; the panel needs
+            // one banner per situation, not one per retry.
+            match st
+                .held
+                .iter_mut()
+                .find(|h| h.peer == label && h.reason == reason)
+            {
+                Some(existing) => existing.at = crate::panel::now_unix(),
+                None => st.held.push(crate::panel::HeldAlert {
+                    peer: label,
+                    reason,
+                    at: crate::panel::now_unix(),
+                }),
+            }
+        }
+
+        // 5. Refresh what the panel shows.
+        {
+            let finished = hub.finished_peers();
+            let mut st = status.lock().unwrap();
+            st.state = if hub.idle() { "watching" } else { "syncing" }.into();
+            // Read out before the peer list is rebuilt: the sentence each peer
+            // gets compares the two folders, and this side's half of that
+            // comparison lives in the very field being assigned.
+            let (mine_files, mine_bytes) = (st.files, st.bytes);
+            // Still owed a session someone asked for by hand.
+            st.pending = !requested.is_empty();
+            st.peers = paired
+                .iter()
+                .map(|id| {
+                    // Totals across every session with this peer, or the panel
+                    // would zero out the moment a sync finished.
+                    let stats = hub.peer_totals(id);
+                    let active = hub.session_stats(id).is_some() && !finished.contains(id);
+                    let waiting = progress
+                        .get(id)
+                        .map(|(_, _, at)| at.elapsed().as_secs())
+                        .unwrap_or(0);
+                    let activity = if !addresses.contains_key(id) {
+                        "не найден в сети".to_string()
+                    } else if !active {
+                        // "Synced" is a claim about two folders, and it was
+                        // being made from one daemon's idleness. On a pair where
+                        // one side keeps gaining files — a browser profile
+                        // inside the folder will do it — the card read
+                        // "синхронизирован" directly above a progress bar
+                        // sitting at 94%.
+                        //
+                        // The peer's totals come from its last greeting, so this
+                        // describes the last time the two spoke rather than this
+                        // instant. Saying which way they disagree would be
+                        // guessing at that age; saying *that* they disagree is
+                        // what the numbers support.
+                        // An audit compared the two folders outright; a count
+                        // only ever compared two numbers. Prefer the answer that
+                        // was actually asked for.
+                        //
+                        // This line used to say "синхронизирован" whenever the
+                        // counts and totals matched — exactly the coincidence
+                        // the audit exists to expose. It said it about a pair
+                        // whose `.env` differed on the two machines in plain
+                        // sight, while the check button above it reported that
+                        // difference correctly. A cheap guess contradicting a
+                        // real answer is worse than no line at all.
+                        match stats.audit.as_ref() {
+                            Some(a) if a.agree => "проверено: папки совпадают".to_string(),
+                            Some(_) => "проверено: папки различаются".to_string(),
+                            None if stats.peer_files == 0 => {
+                                "на связи, ещё не сверялись".to_string()
+                            }
+                            None if stats.peer_files == mine_files
+                                && stats.peer_bytes == mine_bytes =>
+                            {
+                                "счётчики сходятся — точный ответ даёт «Проверить»".to_string()
+                            }
+                            None => "папки разошлись — нужна синхронизация".to_string(),
+                        }
+                    } else if waiting >= 5 {
+                        format!("жду ответа уже {waiting} с")
+                    } else if stats.remaining > 0 {
+                        format!("получаю файлы — осталось {}", stats.remaining)
+                    } else {
+                        "сверяю списки и отдаю файлы".to_string()
+                    };
+                    crate::panel::PeerView {
+                        id: id.to_hex(),
+                        name: names.get(id).cloned().unwrap_or_default(),
+                        activity,
+                        address: addresses.get(id).map(|a| a.to_string()),
+                        syncing: active,
+                        wanted: stats.wanted,
+                        remaining: stats.remaining,
+                        peer_files: stats.peer_files,
+                        peer_bytes: stats.peer_bytes,
+                        files_received: stats.files_received,
+                        bytes_received: stats.bytes_received,
+                        files_sent: stats.files_sent,
+                        deletions_applied: stats.deletions_applied,
+                        conflicts: stats.conflicts,
+                        conflicts_settled: stats.conflicts_settled,
+                        audit: stats.audit.as_ref().map(|a| crate::panel::AuditView {
+                            scope: a.scope.clone(),
+                            agree: a.agree,
+                            ours_files: a.ours_files,
+                            ours_bytes: a.ours_bytes,
+                            theirs_files: a.theirs_files,
+                            theirs_bytes: a.theirs_bytes,
+                            at: audited_at.get(id).copied().unwrap_or(0),
+                        }),
+                        conflict_files: stats
+                            .conflict_paths
+                            .iter()
+                            .map(|c| crate::panel::ConflictView {
+                                path: c.path.clone(),
+                                we_kept: c.we_kept,
+                                set_aside: c.set_aside.clone(),
+                            })
+                            .collect(),
+                        rate: rates.get(id).and_then(|r| r.per_second()),
+                    }
+                })
+                .collect();
+        }
+
+        // 6. `--once`: leave when the job is done rather than keep watching.
+        //
+        // "Done" is deliberately conservative. Idle for an instant means very
+        // little — reconciliation goes quiet between waves, and a peer writing a
+        // large batch says nothing while it works. So it has to be idle, owe
+        // nobody a session, and have moved no bytes, continuously, for
+        // `ONCE_QUIET`. Anything still in flight resets the clock.
+        if a.once {
+            let quiet = hub.idle()
+                && owed.is_empty()
+                && paired.iter().all(|p| !hub.is_active(p))
+                && paired.iter().all(|p| {
+                    rates
+                        .get(p)
+                        .map(|r| r.per_second().is_none())
+                        .unwrap_or(true)
+                });
+            if quiet {
+                if once_quiet_since.is_none() {
+                    once_quiet_since = Some(Instant::now());
+                }
+            } else {
+                once_quiet_since = None;
+            }
+
+            if let Some(since) = once_quiet_since
+                && since.elapsed() >= ONCE_QUIET
+                && once_talked
+            {
+                let files = index.count(folder).unwrap_or(0);
+                println!();
+                println!(
+                    "  done          {} files, {} — folders agree",
+                    human_count(files),
+                    syncapp_core::util::human_bytes(index.total_bytes(folder).unwrap_or(0))
+                );
+                return Ok(());
+            }
+            if started_at.elapsed() >= once_deadline {
+                println!();
+                if once_talked {
+                    println!("  gave up       peer stopped answering; what arrived is on disk");
+                } else {
+                    println!(
+                        "  gave up       no peer answered in {} s",
+                        once_deadline.as_secs()
+                    );
+                }
+                // Whatever did arrive is durable and recorded, so this is a
+                // failure to finish rather than a failure that lost anything.
+                std::process::exit(1);
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A human-facing peer reference: the paired name when there is one, the
+/// short id otherwise.
+fn peer_label(names: &HashMap<PeerId, String>, id: &PeerId) -> String {
+    match names.get(id) {
+        Some(n) if !n.is_empty() => n.clone(),
+        _ => id.short(),
+    }
+}
+
+/// The incremental path: turn a dirty set into index updates, no walking.
+fn apply_changes(
+    index: &Index,
+    folder: FolderId,
+    root: &Path,
+    device: PeerId,
+    mut changes: syncapp_core::watcher::Changes,
+) -> Result<u64> {
+    if changes.needs_rescan {
+        // The feed lost track; the full pass is the only honest recovery.
+        let st = Scanner::new(index, folder)
+            .device(device)
+            .scan(walk::walk(root, 0), |e| walk::hash_file(root, e))
+            .map_err(|e| anyhow::anyhow!("rescanning: {e}"))?;
+        return Ok(st.seen + st.deleted);
+    }
+
+    changes
+        .resolve_ids(index, folder)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut present: Vec<ScanEntry> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    for p in &changes.paths {
+        match walk::stat_entry(root, p) {
+            Some(e) => present.push(e),
+            None => gone.push(p.clone()),
+        }
+    }
+    gone.extend(
+        changes
+            .deletions_in_dirs(index, folder, |d| walk::list_dir(root, d))
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+
+    // Deleted *directories*. Neither feed spells these out per file — FSEvents
+    // names the directory, and the USN journal cannot resolve a parent that is
+    // itself gone — so a dirty path or dirty dir whose disk entry no longer
+    // exists means everything the index holds under it is gone too. If the
+    // path does not exist, no descendant of it can.
+    let mut roots: Vec<String> = changes.paths.iter().cloned().collect();
+    roots.extend(changes.dirs.iter().cloned());
+    for p in roots {
+        if p.is_empty() || walk::full_path(root, &p).exists() {
+            continue;
+        }
+        for (path, meta) in index
+            .scan_prefix(folder, &format!("{p}/"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            if !meta.is_deleted() {
+                gone.push(path);
+            }
+        }
+    }
+
+    // The Windows shape of the same event: the journal reports a deletion in
+    // a *parent* that still exists, and the thing deleted was a subdirectory.
+    // The parent's file listing cannot show it — a directory is not an index
+    // entry — so the index's own idea of the parent's subdirectories is
+    // checked against the disk, and a vanished one takes its subtree.
+    for d in &changes.dirs {
+        let prefix = if d.is_empty() {
+            String::new()
+        } else {
+            format!("{d}/")
+        };
+        let mut subdirs: HashSet<String> = HashSet::new();
+        for (path, meta) in index
+            .scan_prefix(folder, &prefix)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            if meta.is_deleted() {
+                continue;
+            }
+            if let Some((sub, _)) = path[prefix.len()..].split_once('/') {
+                subdirs.insert(format!("{prefix}{sub}"));
+            }
+        }
+        for sd in subdirs {
+            if walk::full_path(root, &sd).exists() {
+                continue;
+            }
+            for (path, meta) in index
+                .scan_prefix(folder, &format!("{sd}/"))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+            {
+                if !meta.is_deleted() {
+                    gone.push(path);
+                }
+            }
+        }
+    }
+    gone.sort();
+    gone.dedup();
+    // A path the index never held is not a deletion, just noise from the feed.
+    gone.retain(|p| {
+        index
+            .get(folder, p)
+            .ok()
+            .flatten()
+            .is_some_and(|m| !m.is_deleted())
+    });
+
+    let st = Scanner::new(index, folder)
+        .device(device)
+        .apply_changes(present, &gone, |e| walk::hash_file(root, e))
+        .map_err(|e| anyhow::anyhow!("applying changes: {e}"))?;
+    Ok(st.hashed + st.unchanged + st.deleted)
+}
