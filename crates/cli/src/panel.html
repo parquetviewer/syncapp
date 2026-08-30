@@ -76,12 +76,38 @@
   }
   .addrset button { padding: 5px 12px; font-size: 12px; background: var(--line); color: var(--fg); }
   .addrset .msg { font-size: 12px; color: var(--dim); }
-  .scope { display: flex; gap: 8px; align-items: center; margin: -6px 0 14px; }
-  .scope input {
-    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
-    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 12px; width: 260px;
-  }
+  .scope { display: flex; gap: 8px; align-items: center; margin: -6px 0 14px; flex-wrap: wrap; }
+  .scope button { padding: 5px 12px; font-size: 12px; background: var(--line); color: var(--fg); }
   .scope .hint { font-size: 12px; }
+  #scope-name { color: var(--fg); font-weight: 600; }
+  #picker { position: fixed; inset: 0; background: #000a; z-index: 11;
+            display: none; align-items: center; justify-content: center; padding: 20px; }
+  #picker.open { display: flex; }
+  #picker .box {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    width: 100%; max-width: 620px; padding: 16px 20px 18px;
+    display: flex; flex-direction: column; max-height: 82vh;
+  }
+  #picker h3 { font-size: 15px; display: flex; align-items: baseline; gap: 12px; }
+  #picker h3 button { margin-left: auto; padding: 3px 10px; font-size: 12px;
+                      background: var(--line); color: var(--fg); }
+  #picker input {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 10px; font: inherit; font-size: 13px; margin: 8px 0 4px;
+  }
+  .crumbs { font-size: 13px; color: var(--dim); margin-top: 8px; word-break: break-all; }
+  .crumbs a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  .crumbs a:hover { text-decoration: underline; }
+  .dirs { overflow: auto; margin: 6px -6px 0; flex: 1; min-height: 80px; }
+  .dirs div {
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 13px;
+  }
+  .dirs div:hover { background: var(--line); }
+  .dirs .none { color: var(--dim); cursor: default; }
+  .dirs .none:hover { background: none; }
+  .picker-foot { display: flex; gap: 8px; margin-top: 12px; }
+  .picker-foot button { padding: 6px 14px; font-size: 13px; }
+  #picker-root { background: var(--line); color: var(--fg); }
   #check { background: var(--line); color: var(--fg); }
   .check { font-size: 13px; margin: -8px 0 14px; display: none; }
   .check.on { display: block; }
@@ -126,10 +152,23 @@
     <span id="syncmsg" class="hint"></span>
   </div>
   <div class="scope">
-    <input id="scope" type="text" placeholder="вся папка"
-           title="Подпапка внутри синхронизируемой, например notes или work/src. Пусто — вся папка.">
-    <span class="hint">— обе кнопки работают только по этой подпапке</span>
+    <button id="pick">Выбрать папку</button>
+    <span id="scope-name" class="hint">вся папка</span>
+    <button id="scope-clear" style="display:none">сбросить</button>
+    <span class="hint">— обе кнопки работают только по выбранной папке</span>
   </div>
+
+  <div id="picker"><div class="box">
+    <h3>Выбор папки <button id="picker-x">закрыть</button></h3>
+    <div id="picker-crumbs" class="crumbs"></div>
+    <input id="picker-q" type="text" placeholder="фильтр по имени" autocomplete="off">
+    <div id="picker-count" class="what"></div>
+    <div id="picker-list" class="dirs"></div>
+    <div class="picker-foot">
+      <button id="picker-take">Выбрать эту папку</button>
+      <button id="picker-root">Вся папка</button>
+    </div>
+  </div></div>
   <div id="checkmsg" class="check"></div>
   <div id="checkerr" class="check"></div>
 
@@ -186,6 +225,7 @@ function render(s) {
   $('state').textContent = STATES[s.state] || s.state;
   $('state').className = 'state ' + s.state;
   $('folder').textContent = s.folder;
+  rootName = (s.folder || '').split(/[\\/]/).filter(Boolean).pop() || 'папка';
   $('files').textContent = num(s.files);
   $('tombs-wrap').style.display = s.tombstones > 0 ? '' : 'none';
   $('tombs').textContent = num(s.tombstones);
@@ -400,7 +440,9 @@ $('modal').addEventListener('click', e => {
   if (e.target === $('modal')) closeConflicts();
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeConflicts();
+  if (e.key !== 'Escape') return;
+  closeConflicts();
+  $('picker').classList.remove('open');
 });
 
 function closeConflicts() {
@@ -495,10 +537,96 @@ $('check').addEventListener('click', async () => {
 // Нужна, когда общий ответ бесполезен: папка, в которую что-то пишет
 // постоянно, никогда не покажет совпадение, а вопрос у человека про тот кусок,
 // в котором он только что работал.
-const scopeParam = () => {
-  const v = $('scope').value.trim();
-  return v ? '&path=' + encodeURIComponent(v) : '';
-};
+// Выбранная подпапка. Пусто — вся папка.
+//
+// Раньше её вписывали руками. Браузер не может отдать странице настоящий путь
+// из системного диалога, а `webkitdirectory` заставил бы его обойти всё дерево,
+// чтобы этот путь собрать — на двух миллионах файлов это не вариант. Поэтому
+// список подпапок отдаёт демон: он и так знает папку, и выбрать несуществующее
+// в таком списке нельзя.
+let scope = '';
+
+const scopeParam = () => (scope ? '&path=' + encodeURIComponent(scope) : '');
+
+function setScope(v) {
+  scope = v;
+  $('scope-name').textContent = v || 'вся папка';
+  $('scope-clear').style.display = v ? '' : 'none';
+}
+
+// Где сейчас стоит проводник — не то же самое, что выбранное: по дереву ходят,
+// прежде чем выбрать.
+let at = '';
+// Имя синхронизируемой папки для первой крошки. Полный путь туда не годится —
+// он длинный и на двух машинах разный.
+let rootName = 'папка';
+
+async function browse(path, q) {
+  at = path;
+  const url = '/dirs?path=' + encodeURIComponent(path)
+    + (q ? '&q=' + encodeURIComponent(q) : '');
+  let j;
+  try {
+    j = await (await fetch(url)).json();
+  } catch {
+    $('picker-list').innerHTML = '<div class="none">демон не отвечает</div>';
+    return;
+  }
+
+  // Хлебные крошки: корень плюс каждый уровень пути, по каждому можно вернуться.
+  const parts = path ? path.split('/') : [];
+  const crumbs = ['<a data-go="">' + esc(rootName) + '</a>'];
+  parts.forEach((p, i) => {
+    const upto = parts.slice(0, i + 1).join('/');
+    crumbs.push('<a data-go="' + esc(upto) + '">' + esc(p) + '</a>');
+  });
+  $('picker-crumbs').innerHTML = crumbs.join(' / ');
+
+  const dirs = j.dirs || [];
+  $('picker-count').textContent = j.total > j.shown
+    ? `показаны ${num(j.shown)} из ${num(j.total)} — уточни фильтр`
+    : (j.total ? `${num(j.total)} подпапок` : '');
+  $('picker-list').innerHTML = dirs.length
+    ? dirs.map(d => `<div data-dir="${esc(d)}">${esc(d)}</div>`).join('')
+    : '<div class="none">' + (q ? 'ничего не нашлось' : 'здесь нет подпапок') + '</div>';
+}
+
+$('pick').addEventListener('click', () => {
+  $('picker').classList.add('open');
+  $('picker-q').value = '';
+  browse(scope, '');
+});
+$('picker-x').addEventListener('click', () => $('picker').classList.remove('open'));
+$('picker').addEventListener('click', e => {
+  if (e.target === $('picker')) $('picker').classList.remove('open');
+});
+$('scope-clear').addEventListener('click', () => setScope(''));
+
+$('picker-list').addEventListener('click', e => {
+  const row = e.target.closest('[data-dir]');
+  if (row) browse(at ? at + '/' + row.dataset.dir : row.dataset.dir, '');
+});
+$('picker-crumbs').addEventListener('click', e => {
+  const a = e.target.closest('[data-go]');
+  if (a) { $('picker-q').value = ''; browse(a.dataset.go, ''); }
+});
+
+// Фильтр применяет демон, а не страница: список обрезается уже после него,
+// иначе поиск не достал бы дальше первой сотни-другой имён.
+let qTimer = 0;
+$('picker-q').addEventListener('input', () => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => browse(at, $('picker-q').value.trim()), 200);
+});
+
+$('picker-take').addEventListener('click', () => {
+  setScope(at);
+  $('picker').classList.remove('open');
+});
+$('picker-root').addEventListener('click', () => {
+  setScope('');
+  $('picker').classList.remove('open');
+});
 
 // Последний показанный ответ, чтобы не перерисовывать одно и то же раз в секунду.
 let shownAudit = '';

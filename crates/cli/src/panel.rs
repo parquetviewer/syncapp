@@ -277,6 +277,12 @@ impl Status {
 
 const PAGE: &str = include_str!("panel.html");
 
+/// Subfolder names handed to the picker in one answer. Enough to scroll, few
+/// enough that a directory of a hundred thousand does not become a response of
+/// a hundred thousand; anything past it is reached by typing into the filter,
+/// which the daemon applies before this cap.
+const PICKER_PAGE: usize = 500;
+
 /// Starts the panel and returns the port it actually listens on.
 ///
 /// Tries the asked-for port first and falls back to an ephemeral one — two
@@ -430,6 +436,62 @@ fn handle(
         st.set_addr = Some((peer, addr.clone()));
         st.event(format!("адрес пира задан вручную: {addr}"));
         let body = json!({ "ok": true, "addr": addr }).to_string();
+        return respond(stream, 200, "application/json", body.as_bytes());
+    }
+
+    // The subfolders directly under one path, so the panel can offer a list to
+    // click through instead of a box to type a path into. A browser cannot hand
+    // a page a real directory path — and a native picker would have to walk the
+    // whole tree to do it — so the daemon, which already knows the folder,
+    // answers the question itself.
+    //
+    // Read-only, and open like `/status.json`: it reports names inside a folder
+    // whose path that route already gives away, to a page bound to 127.0.0.1.
+    if method == "GET" && path.starts_with("/dirs") {
+        let Some(scope) = scope_of(path) else {
+            return respond(stream, 400, "text/plain", b"not a folder");
+        };
+        let root = std::path::PathBuf::from(&status.lock().unwrap().folder);
+        let dir = if scope.is_empty() {
+            root
+        } else {
+            root.join(scope.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        // Filtering happens here rather than in the page. A directory can hold
+        // tens of thousands of subdirectories — this folder has 174 000 across
+        // the tree — and a list truncated before the filter runs is a search
+        // that cannot find anything past the cut.
+        let needle = field(path, "q").to_lowercase();
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                // The engine's own directory is not part of the folder, so it is
+                // not somewhere a sync can be aimed either.
+                if scope.is_empty() && name == syncapp_core::CONTROL_DIR {
+                    continue;
+                }
+                if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                names.push(name);
+            }
+        }
+        names.sort_by_key(|n| n.to_lowercase());
+        // How many matched, before the page is handed a screenful. Saying "500
+        // of 12 000" is the difference between a short list and a wrong one.
+        let total = names.len();
+        names.truncate(PICKER_PAGE);
+        let body = json!({
+            "path": scope,
+            "dirs": names,
+            "total": total,
+            "shown": names.len(),
+        })
+        .to_string();
         return respond(stream, 200, "application/json", body.as_bytes());
     }
 
