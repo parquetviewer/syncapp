@@ -231,11 +231,22 @@ function render(s) {
     // тысячи мелких файлов двигают счётчик, почти не двигая байты.
     const mine = s.files, theirs = p.peer_files;
     const myBytes = s.bytes || 0, theirBytes = p.peer_bytes || 0;
-    const behind = theirs > mine ? theirs - mine : 0;
+    // "Не хватает", а не "осталось". Раньше оба числа на карточке назывались
+  // "осталось" — вот это и то, что в строке состояния, — и означали разное: одно
+  // разницу между папками, другое снимок текущей волны сверки, который *растёт*,
+  // пока сверка идёт. Человек видел 6 300, через секунду 7 300 и справедливо
+  // спрашивал, что происходит.
+  const behind = theirs > mine ? theirs - mine : 0;
+  const behindBytes = theirBytes > myBytes ? theirBytes - myBytes : 0;
     const pct = theirs > 0 ? Math.min(100, Math.round(100 * mine / theirs)) : 0;
     const pctBytes = theirBytes > 0 ? Math.min(100, Math.round(100 * myBytes / theirBytes)) : 0;
     // Полоса идёт по байтам: они двигаются равномерно, а файлы — рывками.
-    const showBar = theirs > 0 && behind > 0;
+    //
+    // Показываем цифры, пока стороны расходятся хоть по чему-то. Раньше условие
+    // было только по файлам, и получалось «109 GiB из 107 GiB (100%)» — полоса
+    // на сто процентов при том, что байтов у нас больше, чем у пира. Это не
+    // прогресс, это две разные папки.
+    const showBar = theirs > 0 && (behind > 0 || behindBytes > 0);
     return `
     <div class="peer">
       <div class="top">
@@ -246,9 +257,9 @@ function render(s) {
       <div class="stats" style="margin-top:6px"><span style="color:var(--fg)">${esc(p.activity || '')}</span></div>
       ${showBar ? `<div class="bar"><div style="width:${pctBytes || pct}%"></div></div>` : ''}
       <div class="stats" style="margin-top:${showBar ? 0 : 8}px">
-        ${showBar ? `<span style="color:var(--fg)">${bytes(myBytes)} из ${bytes(theirBytes)} (<b>${pctBytes}%</b>)</span>` : ''}
-        ${showBar ? `<span>файлов <b>${num(mine)}</b> из <b>${num(theirs)}</b> — осталось ${num(behind)}</span>` : ''}
-        ${theirs > 0 && behind === 0 ? `<span>обе папки по <b>${num(mine)}</b> файлов, ${bytes(myBytes)}</span>` : ''}
+        ${showBar ? `<span style="color:var(--fg)">${bytes(myBytes)} из ${bytes(theirBytes)}${behindBytes ? ` (<b>${pctBytes}%</b>)` : ''}</span>` : ''}
+        ${showBar ? `<span>файлов <b>${num(mine)}</b> из <b>${num(theirs)}</b>${behind ? ` — не хватает ${num(behind)}` : ''}</span>` : ''}
+        ${theirs > 0 && behind === 0 && !behindBytes ? `<span>обе папки по <b>${num(mine)}</b> файлов, ${bytes(myBytes)}</span>` : ''}
         ${p.rate ? `<span style="color:var(--fg)">скорость <b>${speed(p.rate)}</b></span>` : ''}
         <span>принято <b>${bytes(p.bytes_received)}</b></span>
         <span>отдано файлов <b>${num(p.files_sent)}</b></span>

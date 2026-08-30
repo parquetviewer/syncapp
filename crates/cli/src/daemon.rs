@@ -1044,7 +1044,21 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                     } else if waiting >= 5 {
                         format!("жду ответа уже {waiting} с")
                     } else if stats.remaining > 0 {
-                        format!("получаю файлы — осталось {}", stats.remaining)
+                        // Two different numbers were both called "осталось" on
+                        // one card: this one, and the whole-folder gap below it.
+                        // This one also *grows* until reconciliation has walked
+                        // the folder, because it is what has been found so far
+                        // rather than what is left — which is exactly what it
+                        // looked like when someone watched it go 6 300 → 7 300
+                        // in a second and asked what was going on.
+                        if stats.recon_done {
+                            format!("получаю файлы — осталось {}", human_count(stats.remaining))
+                        } else {
+                            format!(
+                                "сверяю списки — нашёл {} расхождений, счёт продолжается",
+                                human_count(stats.remaining)
+                            )
+                        }
                     } else {
                         "сверяю списки и отдаю файлы".to_string()
                     };

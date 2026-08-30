@@ -77,6 +77,7 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
     if s.audit.is_some() {
         into.audit = s.audit.clone();
     }
+    into.recon_done = s.recon_done;
     into.quarantined += s.quarantined;
     into.refused_incoming += s.refused_incoming;
     // Not summed but carried: it is the peer's folder size, the same answer

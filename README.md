@@ -6,10 +6,11 @@ Two-way file sync between Windows and macOS over the local network. No cloud, no
 server, no account — two machines that have been introduced to each other once
 and talk directly after that.
 
-Built for corpora that make other tools give up: millions of small files and
-tens of gigabytes. The largest run so far converged **1 778 539 files / 85.27 GiB**
-between a Windows desktop and a MacBook, byte-identical on both sides, verified
-by sampled SHA-256.
+Built for corpora that make other tools give up. It runs every day on a folder
+of roughly **two million files and 115 GB**, between a Windows desktop and a
+MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files and
+85.27 GiB to byte-identical agreement on both sides, verified by sampled
+SHA-256.
 
 Status: working and in daily use. 194 tests.
 
@@ -56,12 +57,12 @@ and a tail of what happened.
 
 Four things there can act:
 
-- **Синхронизировать** — checks there is a peer to talk to, then asks for one
-  sync. Needed when the daemons run `--listen-only` (see below).
+- **Sync** — checks there is a peer to talk to, then asks for one sync. Needed
+  when the daemons run `--listen-only` (see below).
 - **A peer's address** — type `192.168.1.5` when discovery cannot find the other
   machine. The port is filled in for you; a typed one wins. An address given by
   hand outranks discovery and is not overwritten by it.
-- **Проверить** — compares the two folders outright: both sides sum a 256-bit
+- **Check** — compares the two folders outright: both sides sum a 256-bit
   fingerprint over every path and content hash, and they match exactly when the
   folders hold the same files. Moves nothing. A count agrees by coincidence;
   this does not.
@@ -76,7 +77,8 @@ page the daemon itself serves, so the buttons work with no ceremony and a
 request from anywhere else gets a 403. Nothing on the panel can delete a file or
 reconfigure a folder.
 
-The panel is in Russian. Everything else — code, comments, docs — is in English.
+The panel's own labels are in Russian; the names above are what the buttons do.
+Everything else — code, comments, documentation — is in English.
 
 ## Always on, or on a button
 

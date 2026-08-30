@@ -201,6 +201,9 @@ pub struct SessionStats {
     /// The answer to "are these two folders the same", when one was asked for.
     /// Carried rather than summed: it describes one exchange, not a total.
     pub audit: Option<Audit>,
+    /// Reconciliation has compared the whole folder, so `remaining` counts down
+    /// rather than up. Carried, not summed.
+    pub recon_done: bool,
     /// Losing versions set aside in the control directory rather than lost.
     pub quarantined: u64,
     /// Paths reconciliation knows the peer has and this side has not yet
@@ -325,6 +328,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
         // waves already satisfied (requested and no longer outstanding).
         let satisfied = (self.requested.len() - self.need.len()) as u64;
         out.remaining = (self.recon.divergence().theirs.len() as u64).saturating_sub(satisfied);
+        // Whether `remaining` is a countdown yet. Until reconciliation has
+        // walked the whole folder it is a running tally of what has been found
+        // so far, and it *rises* — which reads as a countdown going backwards
+        // to anyone watching it.
+        out.recon_done = self.recon.is_done();
         out.peer_files = self.peer_files;
         out.peer_bytes = self.peer_bytes;
         out

@@ -568,30 +568,30 @@ mod tests {
     #[test]
     fn a_bare_ip_borrows_the_daemons_own_port() {
         assert_eq!(
-            complete_addr("192.168.3.39", 22335).as_deref(),
-            Some("192.168.3.39:22335")
+            complete_addr("192.168.1.5", 22335).as_deref(),
+            Some("192.168.1.5:22335")
         );
         // The port is per folder, not global: the test pair runs on 22334, and
         // the guess has to follow the daemon that is actually serving the page.
         assert_eq!(
-            complete_addr("192.168.3.39", 22334).as_deref(),
-            Some("192.168.3.39:22334")
+            complete_addr("192.168.1.5", 22334).as_deref(),
+            Some("192.168.1.5:22334")
         );
     }
 
     #[test]
     fn a_typed_port_wins_over_the_guess() {
         assert_eq!(
-            complete_addr("192.168.3.39:9000", 22335).as_deref(),
-            Some("192.168.3.39:9000")
+            complete_addr("192.168.1.5:9000", 22335).as_deref(),
+            Some("192.168.1.5:9000")
         );
     }
 
     #[test]
     fn surrounding_space_is_not_an_error() {
         assert_eq!(
-            complete_addr("  192.168.3.39  ", 22335).as_deref(),
-            Some("192.168.3.39:22335")
+            complete_addr("  192.168.1.5  ", 22335).as_deref(),
+            Some("192.168.1.5:22335")
         );
     }
 
@@ -608,17 +608,17 @@ mod tests {
     fn nonsense_is_still_refused() {
         assert_eq!(complete_addr("мак", 22335), None);
         assert_eq!(complete_addr("192.168.3", 22335), None);
-        assert_eq!(complete_addr("192.168.3.39:", 22335), None);
+        assert_eq!(complete_addr("192.168.1.5:", 22335), None);
         assert_eq!(complete_addr("", 22335), None);
     }
 
     #[test]
     fn before_the_daemon_binds_there_is_no_port_to_lend() {
         // Better to ask for the port than to send the dialler at port 0.
-        assert_eq!(complete_addr("192.168.3.39", 0), None);
+        assert_eq!(complete_addr("192.168.1.5", 0), None);
         assert_eq!(
-            complete_addr("192.168.3.39:22335", 0).as_deref(),
-            Some("192.168.3.39:22335")
+            complete_addr("192.168.1.5:22335", 0).as_deref(),
+            Some("192.168.1.5:22335")
         );
     }
 }

@@ -6,11 +6,11 @@ Zwei-Wege-Dateisynchronisation zwischen Windows und macOS über das lokale Netz.
 Keine Cloud, kein Server, kein Konto — zwei Rechner werden einander einmal
 vorgestellt und reden danach direkt miteinander.
 
-Gebaut für Datenmengen, an denen andere Werkzeuge aufgeben: Millionen kleiner
-Dateien und zweistellige Gigabyte. Der bislang größte Lauf brachte **1 778 539
-Dateien / 85,27 GiB** zwischen einem Windows-Desktop und einem MacBook zur
-Deckung — Byte für Byte identisch auf beiden Seiten, geprüft mit stichprobenhaft
-gerechnetem SHA-256.
+Gebaut für Datenmengen, an denen andere Werkzeuge aufgeben. Es läuft täglich auf
+einem Ordner von rund **zwei Millionen Dateien und 115 GB**, zwischen einem
+Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrollierte
+Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
+Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
 Stand: läuft, täglich im Einsatz. 194 Tests.
 
@@ -57,14 +57,14 @@ Ordner statt über die laufende Abgleichswelle, und was zuletzt passiert ist.
 
 Vier Dinge dort können etwas auslösen:
 
-- **Синхронизировать** (Synchronisieren) — prüft erst, ob überhaupt jemand da
-  ist, und bittet dann um einen Durchlauf. Nötig, wenn die Daemons mit
-  `--listen-only` laufen (siehe unten).
+- **Synchronisieren** — prüft erst, ob überhaupt jemand da ist, und bittet dann
+  um einen Durchlauf. Nötig, wenn die Daemons mit `--listen-only` laufen (siehe
+  unten).
 - **Adresse einer Gegenstelle** — `192.168.1.5` eintippen, wenn die andere
   Maschine nicht automatisch gefunden wird. Der Port wird ergänzt; ein selbst
   angegebener gewinnt. Eine von Hand gesetzte Adresse steht über dem, was die
   Erkennung findet, und wird von ihr nicht überschrieben.
-- **Проверить** (Prüfen) — vergleicht beide Ordner wirklich: jede Seite bildet
+- **Prüfen** — vergleicht beide Ordner wirklich: jede Seite bildet
   eine 256-Bit-Summe über sämtliche Pfade und Inhalts-Hashes, und die stimmen
   genau dann überein, wenn in beiden Ordnern dasselbe liegt. Es wird nichts
   übertragen. Ein Dateizähler stimmt zufällig überein; das hier nicht.
@@ -80,7 +80,9 @@ und in die Seite eingebacken wird, die der Daemon selbst ausliefert: die
 Schaltflächen funktionieren ohne Umstände, eine Anfrage von woanders bekommt
 403. Nichts am Panel kann eine Datei löschen oder einen Ordner umkonfigurieren.
 
-Das Panel ist auf Russisch. Alles andere — Code, Kommentare — ist auf Englisch.
+Die Beschriftungen im Panel selbst sind auf Russisch; die Namen oben sagen, was
+die Schaltflächen tun. Alles andere — Code, Kommentare, Dokumentation — ist auf
+Englisch.
 
 ## Dauerhaft an, oder auf Knopfdruck
 
