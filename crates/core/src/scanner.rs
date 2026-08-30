@@ -415,7 +415,19 @@ impl<'a> Scanner<'a> {
 
         let generation = self.index.next_generation(self.folder)?;
         let mut side = self.side(generation)?;
-        run_pipeline(&mut side, entries.into_iter(), &hash, CHUNK)?;
+        // Machine-generated caches never enter the index — not indexed, not
+        // offered, not fetched, each machine keeps its own. Filtered before
+        // hashing, so a walk over a big `__pycache__` costs a name check per
+        // file rather than a read. See [`crate::versions::is_regenerable`] for
+        // why syncing them cannot ever converge.
+        run_pipeline(
+            &mut side,
+            entries
+                .into_iter()
+                .filter(|e| !crate::versions::is_regenerable(&e.path)),
+            &hash,
+            CHUNK,
+        )?;
         side.finish()?;
 
         let mut st = side.st;
@@ -456,7 +468,7 @@ impl<'a> Scanner<'a> {
         // keeping conflicts outside the folder exists to prevent.
         let gone: Vec<String> = gone
             .iter()
-            .filter(|p| !crate::walk::is_control_path(p))
+            .filter(|p| !crate::walk::is_control_path(p) && !crate::versions::is_regenerable(p))
             .cloned()
             .collect();
         let gone = &gone[..];
@@ -488,9 +500,9 @@ impl<'a> Scanner<'a> {
 
         run_pipeline(
             &mut side,
-            present
-                .into_iter()
-                .filter(|e| !crate::walk::is_control_path(&e.path)),
+            present.into_iter().filter(|e| {
+                !crate::walk::is_control_path(&e.path) && !crate::versions::is_regenerable(&e.path)
+            }),
             &hash,
             CHUNK,
         )?;

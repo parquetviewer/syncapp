@@ -12,7 +12,7 @@ Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrol
 Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
 Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
-Stand: läuft, täglich im Einsatz. 194 Tests.
+Stand: läuft, täglich im Einsatz. 197 Tests.
 
 ```
 cargo build --release
@@ -58,8 +58,10 @@ Ordner statt über die laufende Abgleichswelle, und was zuletzt passiert ist.
 Vier Dinge dort können etwas auslösen:
 
 - **Synchronisieren** — prüft erst, ob überhaupt jemand da ist, und bittet dann
-  um einen Durchlauf. Nötig, wenn die Daemons mit `--listen-only` laufen (siehe
-  unten).
+  um einen Durchlauf. Ist die Übertragung fertig, lässt der Daemon denselben
+  Vergleich laufen wie „Prüfen", und die Schaltfläche meldet dessen Urteil —
+  „fertig" ist gemessen, nicht angenommen. Nötig, wenn die Daemons mit
+  `--listen-only` laufen (siehe unten).
 - **Adresse einer Gegenstelle** — `192.168.1.5` eintippen, wenn die andere
   Maschine nicht automatisch gefunden wird. Der Port wird ergänzt; ein selbst
   angegebener gewinnt. Eine von Hand gesetzte Adresse steht über dem, was die
@@ -121,6 +123,14 @@ des synchronisierten Baums, und nichts davon verbreitet sich weiter. Eine Datei
 `file.sync-conflict-2026.txt` neben dem Original würde selbst synchronisiert,
 danach hätte jedes Gerät eine Konfliktkopie, und die Kopien stünden untereinander
 im Konflikt.
+
+**Maschinell erzeugte Caches bleiben lokal.** Eine `.pyc` in `__pycache__`
+schreibt Python aus der Quelle daneben, mit deren mtime im Kopf — zwei Rechner
+halten nie lange dieselben Bytes, und das Synchronisieren solcher Dateien kommt
+nie zur Deckung: der nächste Lauf des Codes überschreibt, was der Abgleich
+gerade gebracht hat. Sie werden deshalb weder indiziert noch angeboten noch
+geholt; jeder Rechner behält seinen eigenen. Gefunden als die einzige Abweichung
+zwischen zwei Ordnern mit 1,9 Millionen Dateien, die kein Abgleich beseitigte.
 
 **Löschungen verbreiten sich, und sie haben eine Sicherung.** Eine gelöschte
 Datei hinterlässt einen Grabstein, damit „diese Gegenstelle hat gelöscht"
@@ -197,7 +207,7 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 cargo test
 ```
 
-194 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
+197 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
 Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt das
 Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
 Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft das,

@@ -306,6 +306,22 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         );
     }
 
+    // Machine-generated caches indexed by earlier builds. Forgotten outright,
+    // like the control directory above: a tombstone would announce a deletion
+    // and the peer would delete a cache it was right to keep. Once both sides
+    // have forgotten them, neither ever offers them again — measured live as
+    // the only divergence between two folders of 1.9 million files, one
+    // `bot.cpython-312.pyc` a live Python rewrote after every sync.
+    let stray_caches = index
+        .forget_matching(folder, syncapp_core::versions::is_regenerable)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if stray_caches > 0 {
+        println!(
+            "  cleaned       {} cached-bytecode entries; caches stay machine-local now",
+            human_count(stray_caches)
+        );
+    }
+
     let trash = syncapp_core::safety::Trash::new(&root);
     if let Ok(st) = trash.sweep(&fs)
         && st.expired + st.over_cap > 0
@@ -435,6 +451,11 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     let mut audited_at: HashMap<PeerId, u64> = HashMap::new();
     // Which subfolder the outstanding sync request named; empty is everything.
     let mut sync_scope = String::new();
+    // A button sync is followed by the audit the check button runs, and the
+    // page's "готово" reports that verdict instead of asserting one. Scope to
+    // check once the sync's sessions finish; whether that audit is in flight.
+    let mut verify_after: Option<String> = None;
+    let mut verify_running = false;
 
     // Manual addresses first, so a dead multicast domain cannot strand two
     // machines that can perfectly well reach each other. mDNS may still update
@@ -877,10 +898,17 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 // Handed over in the same breath it is taken, so the page never
                 // sees a moment where neither flag is set and reads it as done.
                 st.pending = true;
+                // "Готово — папки совпадают" used to be written by the page the
+                // moment the session closed — a claim nothing checked, shown on
+                // the same screen as a real check saying the opposite. The sync
+                // is now followed by that same check, and the page holds its
+                // verdict until the answer lands.
+                st.verifying = true;
                 // A sync aimed at one subfolder, which the dial below has to
                 // know about. Kept beside the debt rather than inside it: the
                 // debt is per peer and the scope is per request.
                 sync_scope = std::mem::take(&mut st.requested_scope);
+                verify_after = Some(sync_scope.clone());
                 drop(st);
                 owed.extend(paired.iter().copied());
                 requested.extend(paired.iter().copied());
@@ -939,6 +967,40 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             Ok(n) if n > 0 => once_talked = true,
             Ok(_) => {}
             Err(e) => println!("  network       {e}"),
+        }
+
+        // 4a. The follow-up to a button sync: the check its "готово" used to
+        // merely assert. Fired once the sync's sessions have all finished;
+        // `verifying` cleared once the audit itself has answered, and the page
+        // holds its verdict until then.
+        if verify_running && hub.idle() {
+            verify_running = false;
+            status.lock().unwrap().verifying = false;
+        }
+        if verify_after.is_some() && requested.is_empty() && hub.idle() && !verify_running {
+            let scope = verify_after.take().expect("just checked");
+            let mut fired = false;
+            for id in paired.iter().filter(|p| addresses.contains_key(p)) {
+                if hub.is_active(id) {
+                    continue;
+                }
+                match hub.audit_with_in(&node, *id, &scope) {
+                    Ok(()) => {
+                        audited_at.insert(*id, crate::panel::now_unix());
+                        fired = true;
+                    }
+                    Err(e) => println!("  verify        {} failed to start: {e}", id.short()),
+                }
+            }
+            let mut st = status.lock().unwrap();
+            if fired {
+                st.event("синхронизация прошла — сверяю итог".to_string());
+                verify_running = true;
+            } else {
+                // Nobody left to ask. The page falls back to reporting the
+                // sync alone rather than waiting forever for a verdict.
+                st.verifying = false;
+            }
         }
         {
             let ms = t_net.elapsed().as_millis() as u64;
@@ -1077,7 +1139,6 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                         files_sent: stats.files_sent,
                         deletions_applied: stats.deletions_applied,
                         conflicts: stats.conflicts,
-                        conflicts_settled: stats.conflicts_settled,
                         audit: stats.audit.as_ref().map(|a| crate::panel::AuditView {
                             scope: a.scope.clone(),
                             agree: a.agree,

@@ -53,10 +53,6 @@ pub struct PeerView {
     pub files_sent: u64,
     pub deletions_applied: u64,
     pub conflicts: u64,
-    /// Conflicts settled without a word, on paths a tool regenerates. Shown so
-    /// that quietly discarding a losing copy stays visible rather than being a
-    /// silent exception to "nothing is ever lost".
-    pub conflicts_settled: u64,
     /// Which paths those were — a sample, up to what the session kept.
     ///
     /// The number alone sends a human looking through their whole folder for
@@ -175,6 +171,10 @@ pub struct Status {
     /// this the page has to guess from "not syncing", which right after a press
     /// means *not yet* and not *finished*.
     pub pending: bool,
+    /// The follow-up audit of a button sync has not answered yet. The page
+    /// keeps the button held and its verdict unwritten until this clears —
+    /// "готово" is the audit's answer now, not the page's assumption.
+    pub verifying: bool,
     /// An address a human typed for a peer: `(peer id hex, ip:port)`.
     ///
     /// Discovery finds peers on a quiet LAN and fails on every interesting
@@ -235,6 +235,7 @@ impl Status {
             "started": self.started,
             "sync_requested": self.sync_requested,
             "pending": self.pending,
+            "verifying": self.verifying,
             "now": now_unix(),
             "peers": self.peers.iter().map(|p| json!({
                 "id": p.id,
@@ -252,7 +253,6 @@ impl Status {
                 "files_sent": p.files_sent,
                 "deletions_applied": p.deletions_applied,
                 "conflicts": p.conflicts,
-                "conflicts_settled": p.conflicts_settled,
                 "conflict_files": p.conflict_files.iter().map(|c| json!({
                     "path": c.path,
                     "we_kept": c.we_kept,

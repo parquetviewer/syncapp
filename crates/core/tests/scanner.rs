@@ -323,3 +323,114 @@ fn forgetting_a_prefix_leaves_no_tombstone_behind() {
     // Removing rows twice is what a daemon does on every start.
     assert_eq!(index.forget_prefix(1, ".syncapp/").unwrap(), 0);
 }
+
+/// Machine-generated caches never enter the index — through either door.
+///
+/// The full scan and the change feed are separate paths, and a filter on one
+/// of them alone is how the control directory once leaked through: pruned by
+/// the walk, indexed by the feed. `.pyc` inside `__pycache__` gets the same
+/// two-door treatment, because a cache that reaches the index syncs, and a
+/// synced cache is rewritten by the next run of the code — the pair can never
+/// again agree.
+#[test]
+fn cached_bytecode_enters_by_neither_door() {
+    let (_d, index) = open();
+    let h = Hasher::new();
+    // Door one: the full scan.
+    Scanner::new(&index, 1)
+        .scan(
+            vec![
+                entry("keep.py", 10, 1),
+                entry("pkg/__pycache__/mod.cpython-312.pyc", 20, 2),
+            ],
+            |e| h.hash(e),
+        )
+        .unwrap();
+    // Door two: the change feed.
+    Scanner::new(&index, 1)
+        .apply_changes(
+            vec![entry("pkg/__pycache__/other.cpython-312.pyc", 30, 3)],
+            &[],
+            |e| h.hash(e),
+        )
+        .unwrap();
+
+    let indexed: Vec<String> = index
+        .scan_prefix(1, "")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(indexed, vec!["keep.py".to_string()]);
+    // Never even read: on a large cache directory that is the difference
+    // between a name check and hashing every file in it.
+    assert_eq!(h.asked(), vec!["keep.py".to_string()]);
+}
+
+/// Rows an older build left behind are removed outright, wherever they sit.
+///
+/// `forget_prefix` repairs one directory; caches are scattered through the
+/// tree. Same rule though: no tombstones, because a tombstone announces a
+/// deletion and the peer would delete a cache it was right to keep.
+#[test]
+fn forgetting_matching_rows_reaches_scattered_paths() {
+    let (_d, index) = open();
+    let h = Hasher::new();
+    Scanner::new(&index, 1)
+        .scan(
+            vec![
+                entry("keep.py", 10, 1),
+                entry("a/__pycache__/x.cpython-312.pyc", 20, 2),
+                entry("b/deep/__pycache__/y.cpython-314.pyc", 30, 3),
+            ],
+            |e| h.hash(e),
+        )
+        .unwrap();
+    // scan() filters these now, so plant them the way an old build did.
+    let mut ing = index.ingest().unwrap();
+    for (p, sz) in [
+        ("a/__pycache__/x.cpython-312.pyc", 20u64),
+        ("b/deep/__pycache__/y.cpython-314.pyc", 30),
+    ] {
+        ing.put(
+            1,
+            p,
+            &syncapp_core::index::FileMeta {
+                size: sz,
+                mtime_ns: 1,
+                file_id: 0,
+                content_hash: [9u8; 32],
+                version: 1,
+                generation: 1,
+                flags: 0,
+            },
+        )
+        .unwrap();
+    }
+    ing.commit().unwrap();
+    assert_eq!(index.scan_prefix(1, "").unwrap().len(), 3);
+
+    let gone = index
+        .forget_matching(1, syncapp_core::versions::is_regenerable)
+        .unwrap();
+    assert_eq!(gone, 2);
+    let left: Vec<String> = index
+        .scan_prefix(1, "")
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(left, vec!["keep.py".to_string()]);
+    assert_eq!(
+        index.count_tombstones(1).unwrap(),
+        0,
+        "a forget must not announce"
+    );
+    // Every start runs this; the second pass has nothing to do.
+    assert_eq!(
+        index
+            .forget_matching(1, syncapp_core::versions::is_regenerable)
+            .unwrap(),
+        0
+    );
+}

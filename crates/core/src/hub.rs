@@ -71,7 +71,6 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
             None => {}
         }
     }
-    into.conflicts_settled += s.conflicts_settled;
     // Carried, not merged: an audit is the verdict of one exchange, and the
     // newest one is the only one still true.
     if s.audit.is_some() {

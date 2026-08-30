@@ -306,7 +306,6 @@ function render(s) {
         ${p.deletions_applied > 0 ? `<span>удалений <b>${num(p.deletions_applied)}</b></span>` : ''}
         ${p.conflicts > 0 ? `<span class="open-conf" data-peer="${esc(p.id)}" style="color:var(--warn)"
               title="показать, какие файлы">конфликтов <b>${num(p.conflicts)}</b></span>` : ''}
-        ${p.conflicts_settled > 0 ? `<span title="файлы, которые пересоздаёт сам инструмент — кэш байткода в __pycache__. Победитель выбран тем же правилом, но копия не сохранялась: она появится заново.">улажено само <b>${num(p.conflicts_settled)}</b></span>` : ''}
       </div>
       <div class="addrset">
         <input type="text" placeholder="${p.address ? esc(p.address) : '192.168.1.5'}"
@@ -346,6 +345,15 @@ const TOKEN = '__TOKEN__';
 // разблокировалась. Синхронизация при этом шла, но выглядело так, будто
 // нажатие пропало, и её жали снова и снова.
 let pressed = false;
+// Серверные часы из последнего ответа. Метки проверок ставит демон, значит и
+// сравнивать их надо с его часами, а не с браузерными.
+let lastNow = 0;
+// Когда нажали «Синхронизировать», по часам демона: вердикт годится, только
+// если проверка случилась после нажатия, а не осталась от прошлого раза.
+let pressedAt = 0;
+// Метка проверки, чей вердикт уже стоит в строке кнопки, — чтобы более свежая
+// проверка убирала устаревший вердикт, а не спорила с ним.
+let verdictAt = 0;
 
 function syncButton(s) {
   const btn = $('sync'), msg = $('syncmsg');
@@ -356,16 +364,47 @@ function syncButton(s) {
   // открыта (busy). Три флага подряд, без разрывов между ними, — именно
   // поэтому демон и выставляет pending в тот же миг, что снимает
   // sync_requested.
-  const working = s.sync_requested || s.pending || busy;
+  // Просьба живёт, пока демон её не отработал — включая проверку итога: после
+  // передачи он сам запускает ту же сверку, что и кнопка «Проверить», и только
+  // её вердикт становится ответом. Раньше здесь было «готово — папки
+  // совпадают», которое никто не проверял, — и оно спорило с настоящей
+  // проверкой на этой же странице: та говорила «различаются», эта — «совпало»,
+  // об одних и тех же папках.
+  const working = s.sync_requested || s.pending || busy || s.verifying;
 
   if (pressed && !working) {
     pressed = false;
-    msg.textContent = 'готово — папки совпадают';
-    msg.className = 'hint ok';
+    const a = (s.peers || []).map(p => p.audit).find(a => a && a.at >= pressedAt);
+    if (a && a.agree) {
+      msg.textContent = 'готово — папки совпадают (проверено)';
+      msg.className = 'hint ok';
+    } else if (a) {
+      msg.textContent = 'синхронизация прошла, но папки уже различаются — в них продолжается запись';
+      msg.className = 'hint';
+    } else {
+      // Проверка не состоялась (пир ушёл сразу после передачи) — сказать
+      // меньше честнее, чем угадать.
+      msg.textContent = 'синхронизация завершена';
+      msg.className = 'hint';
+    }
+    verdictAt = a ? a.at : lastNow;
   }
+
+  // Вердикт не должен переживать более свежую проверку: если «Проверить»
+  // позже сказала другое, старая строка убирается, а не спорит с ней.
+  if (!pressed && verdictAt) {
+    const newest = Math.max(0, ...(s.peers || []).map(p => (p.audit ? p.audit.at : 0)));
+    if (newest > verdictAt) {
+      msg.textContent = '';
+      verdictAt = 0;
+    }
+  }
+
   if (pressed || working) {
     btn.disabled = true;
-    btn.textContent = busy ? 'Синхронизирую…' : 'Начинаю…';
+    btn.textContent = s.sync_requested || s.pending ? 'Начинаю…'
+      : busy ? 'Синхронизирую…'
+      : 'Проверяю итог…';
     return;
   }
   btn.textContent = 'Синхронизировать';
@@ -682,6 +721,7 @@ $('sync').addEventListener('click', async () => {
       return;
     }
     pressed = true;
+    pressedAt = lastNow;
     msg.textContent = 'связь есть — начинаю';
     msg.className = 'hint';
   } catch {
@@ -696,6 +736,7 @@ async function tick() {
     const r = await fetch('/status.json', { cache: 'no-store' });
     const s = await r.json();
     last = s;
+    lastNow = s.now || 0;
     render(s);
     syncButton(s);
     checkPanel(s);

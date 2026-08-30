@@ -12,7 +12,7 @@ MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files an
 85.27 GiB to byte-identical agreement on both sides, verified by sampled
 SHA-256.
 
-Status: working and in daily use. 194 tests.
+Status: working and in daily use. 197 tests.
 
 ```
 cargo build --release
@@ -57,8 +57,10 @@ and a tail of what happened.
 
 Four things there can act:
 
-- **Sync** — checks there is a peer to talk to, then asks for one sync. Needed
-  when the daemons run `--listen-only` (see below).
+- **Sync** — checks there is a peer to talk to, then asks for one sync. When
+  the transfer finishes, the daemon re-runs the Check comparison and the button
+  reports that verdict — "done" is measured, not assumed. Needed when the
+  daemons run `--listen-only` (see below).
 - **A peer's address** — type `192.168.1.5` when discovery cannot find the other
   machine. The port is filled in for you; a typed one wins. An address given by
   hand outranks discovery and is not overwritten by it.
@@ -114,6 +116,14 @@ winners. The copy that lost goes to `.syncapp/conflicts`, outside the synced
 tree, and nothing about it propagates. Writing `file.sync-conflict-2026.txt`
 next to the original would sync too, and then every device has a conflict copy
 and the copies conflict with each other.
+
+**Machine-generated caches stay machine-local.** A `.pyc` inside `__pycache__`
+is written by Python from the source beside it, with the source's mtime baked
+into its header — two machines never hold the same bytes for long, and syncing
+them can never converge, because the next run of the code rewrites what the
+sync just delivered. So they are not indexed, not offered, not fetched; each
+machine keeps its own. Found as the only divergence between two folders of 1.9
+million files, resynced daily to no effect.
 
 **Deletions propagate, and are guarded.** A deleted file leaves a tombstone, so
 "this peer deleted it" is distinguishable from "this peer has not received it
@@ -181,7 +191,7 @@ peer releases one more — a peer that is answering is a peer that has room.
 cargo test
 ```
 
-194 of them, and the interesting ones are not unit tests. `SimNet` runs the
+197 of them, and the interesting ones are not unit tests. `SimNet` runs the
 protocol under reordering, duplication and partition; `SimFs` runs the applier
 against a filesystem that models crash semantics honestly; the semantics suite
 drives two real peers through real files and asserts the thing that matters —

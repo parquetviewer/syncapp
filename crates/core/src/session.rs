@@ -193,11 +193,6 @@ pub struct SessionStats {
     pub conflicts: u64,
     /// Which paths those were, up to [`CONFLICT_SAMPLE`] of them.
     pub conflict_paths: Vec<ConflictNote>,
-    /// Conflicts settled without a word: the same winner as any other, but on a
-    /// path a tool regenerates, so nothing was counted and nothing set aside.
-    /// Counted here so that "nothing is ever lost" stays checkable rather than
-    /// quietly untrue.
-    pub conflicts_settled: u64,
     /// The answer to "are these two folders the same", when one was asked for.
     /// Carried rather than summed: it describes one exchange, not a total.
     pub audit: Option<Audit>,
@@ -724,6 +719,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
             if self.requested.contains(path) {
                 continue;
             }
+            // Not even asked for: fetching a machine-generated cache from a
+            // peer still indexing them would only be thrown away by `decide`,
+            // and re-fetched by every following session.
+            if versions::is_regenerable(path) {
+                continue;
+            }
             self.need.insert(path.clone(), *hash);
             self.requested.insert(path.clone());
             paths.push(path.clone());
@@ -903,6 +904,19 @@ impl<'a, F: FileSystem> Session<'a, F> {
         their_was: Option<&Hash>,
         their_version: &VersionVector,
     ) -> Result<Verdict> {
+        // A machine-generated cache never crosses, whatever a peer offers.
+        // Settling its conflicts quietly — the previous treatment — was not
+        // enough: the file still synced, and a live Python rewrote it from the
+        // source beside it the moment it landed, embedding a fresh source
+        // mtime. Every sync converged the pair; every run of the code
+        // un-converged it. Measured live as one `bot.cpython-312.pyc`
+        // oscillating forever — the only divergence between two folders of
+        // 1.9 million files, resynced daily to no effect. See
+        // [`versions::is_regenerable`]; the scanner refuses these too, so this
+        // guard only fires against a peer running an older build.
+        if versions::is_regenerable(path) {
+            return Ok(Verdict::Skip);
+        }
         let Some(meta) = self.index.get(self.folder, path)? else {
             // Nothing recorded here at all, so nothing to disagree with.
             return Ok(Verdict::Take {
@@ -961,18 +975,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     // defensible, humanly meaningless, and it buried the number
                     // that matters: real concurrent edits.
                     let revival = our_hash == TOMBSTONE_HASH || *their_hash == TOMBSTONE_HASH;
-                    // Something a tool rebuilds, not something anyone wrote. The
-                    // verdict below is unchanged — both sides still pick the same
-                    // winner, or the folders would not converge — but it is
-                    // neither counted nor set aside. See
-                    // [`versions::is_regenerable`]: these conflict on every
-                    // machine that has run the code, forever, and the cost is a
-                    // real conflict buried under them.
-                    let regenerable = versions::is_regenerable(path);
-                    if regenerable {
-                        self.stats.conflicts_settled += 1;
-                    }
-                    if !revival && !regenerable {
+                    if !revival {
                         self.stats.conflicts += 1;
                         // Recorded here rather than where the copy is moved:
                         // this is the only place that knows *why* — which side
@@ -993,9 +996,8 @@ impl<'a, F: FileSystem> Session<'a, F> {
                         // first — never deleted, and never inside the folder.
                         Side::Theirs => Verdict::Take {
                             merged,
-                            // A tombstone has no bytes to set aside, and neither
-                            // has a file the machine writes again by itself.
-                            quarantine: !meta.is_deleted() && !regenerable,
+                            // A tombstone has no bytes to set aside.
+                            quarantine: !meta.is_deleted(),
                         },
                         // Ours stays. **Their** losing copy is quarantined by
                         // them, on their machine — which is why nothing has to

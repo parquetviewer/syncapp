@@ -987,77 +987,103 @@ fn the_serving_side_learns_the_peer_grew() {
     assert_eq!(sa.peer_bytes, 3);
 }
 
-/// A cached bytecode file is not a version of anyone's work.
+/// A machine-generated cache stays machine-local: never indexed, never
+/// offered, never fetched.
 ///
 /// Python writes a `.pyc` from the `.py` beside it, on each machine
-/// independently, and the two are never byte-identical — the header records the
-/// source's mtime, which differs the moment the source is copied. So every
-/// machine that has run the code disagrees with every other about every cached
-/// module, and a real conflict ends up buried under them.
-///
-/// The verdict has to stay identical, or the folders stop converging. Only the
-/// bookkeeping changes: not counted, not quarantined.
+/// independently, and the header records the source's mtime — so the two are
+/// never byte-identical, and syncing them can never converge: a live Python
+/// rewrites its cache from the source the moment the synced copy lands.
+/// Measured on the real pair as one `bot.cpython-312.pyc` oscillating forever,
+/// the only divergence between two folders of 1.9 million files. The earlier
+/// treatment — settle the conflict quietly but still transfer — silenced the
+/// report and left the oscillation.
 #[test]
-fn a_cached_bytecode_file_is_settled_without_a_conflict() {
+fn cached_bytecode_stays_machine_local() {
     let fs = RealFs::new();
     let (a, b) = (peer("a"), peer("b"));
     let cached = "pkg/__pycache__/bot.cpython-312.pyc";
     let written = "pkg/notes.txt";
-    put(&fs, &a.root, &[(cached, b"shared"), (written, b"shared")]);
-    put(&fs, &b.root, &[(cached, b"shared"), (written, b"shared")]);
-    reindex(&a);
-    reindex(&b);
-
-    // Both sides edit both files without seeing each other: two conflicts by
-    // the engine's rules, of which only one is worth a person's attention.
+    // Different cache bytes on each machine — the permanent state of any pair
+    // that has run the code — and one real file only A holds.
     put(
         &fs,
         &a.root,
-        &[(cached, b"a's bytecode"), (written, b"a's notes")],
+        &[(cached, b"a's bytecode"), (written, b"the work")],
     );
-    put(
-        &fs,
-        &b.root,
-        &[(cached, b"b's bytecode"), (written, b"b's notes")],
-    );
+    put(&fs, &b.root, &[(cached, b"b's bytecode")]);
     reindex(&a);
     reindex(&b);
 
     let (sa, sb) = sync(&a, &b, &fs);
 
-    assert_eq!(sa.conflicts, 1, "the cached file was still reported");
-    assert_eq!(sb.conflicts, 1);
+    // The real file crossed; the caches did not, in either direction.
     assert_eq!(
-        sa.conflicts_settled, 1,
-        "the cached file was not settled quietly"
+        fs.read(&b.root.join(written)).unwrap(),
+        b"the work".to_vec(),
+        "the real file was not synced"
     );
-    assert_eq!(sb.conflicts_settled, 1);
-    assert_eq!(
-        sa.conflict_paths.len(),
-        1,
-        "the panel would still list the cached file"
-    );
-    assert_eq!(sa.conflict_paths[0].path, written);
-
-    // Same winner on both machines, which is the part that must not change.
     assert_eq!(
         fs.read(&a.root.join(cached)).unwrap(),
-        fs.read(&b.root.join(cached)).unwrap(),
-        "the two machines kept different bytecode"
+        b"a's bytecode".to_vec()
     );
-    // Exactly one thing set aside, and it is the file someone wrote.
-    let kept = quarantined(&a.root)
-        .into_iter()
-        .chain(quarantined(&b.root))
-        .collect::<Vec<_>>();
     assert_eq!(
-        kept.len(),
-        1,
-        "the losing bytecode was kept as though it mattered"
+        fs.read(&b.root.join(cached)).unwrap(),
+        b"b's bytecode".to_vec()
+    );
+    assert_eq!(sa.conflicts, 0, "machine-local caches must not conflict");
+    assert_eq!(sb.conflicts, 0);
+
+    // And the indexes agree completely — the exact figure the panel's check
+    // compares. With the caches indexed, this is what could never come true.
+    let ca = syncapp_core::recon::whole_folder(&a.index, FOLDER).unwrap();
+    let cb = syncapp_core::recon::whole_folder(&b.index, FOLDER).unwrap();
+    assert_eq!(ca.count, cb.count);
+    assert_eq!(
+        ca.fingerprint, cb.fingerprint,
+        "the caches reached the index and broke the audit forever"
+    );
+}
+
+/// A peer still running a build that indexes caches offers them; this side
+/// must neither fetch nor record what it is offered.
+#[test]
+fn an_offered_cache_from_a_stale_peer_is_refused() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let cached = "pkg/__pycache__/bot.cpython-312.pyc";
+    put(&fs, &a.root, &[(cached, b"stale peer's bytecode")]);
+    reindex(&a);
+    // Plant the cache in A's index the way an old build would have left it —
+    // the scanner refuses these now, so it goes in by hand.
+    let entry = walk::stat_entry(&a.root, cached).expect("stat");
+    let mut ing = a.index.ingest().unwrap();
+    ing.put(
+        FOLDER,
+        cached,
+        &syncapp_core::index::FileMeta {
+            size: entry.size,
+            mtime_ns: entry.mtime_ns,
+            file_id: entry.file_id,
+            content_hash: [7u8; 32],
+            version: 1,
+            generation: 1,
+            flags: 0,
+        },
+    )
+    .unwrap();
+    ing.commit().unwrap();
+    reindex(&b);
+
+    sync(&a, &b, &fs);
+
+    assert!(
+        !b.root.join(cached).exists(),
+        "the cache crossed the wire from a stale peer"
     );
     assert!(
-        kept[0] == b"a's notes".to_vec() || kept[0] == b"b's notes".to_vec(),
-        "what was set aside is not the file a person wrote"
+        b.index.get(FOLDER, cached).unwrap().is_none(),
+        "the cache was recorded even though it must never be"
     );
 }
 

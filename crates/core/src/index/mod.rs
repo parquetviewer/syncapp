@@ -437,6 +437,35 @@ impl Index {
         Ok(rows.len() as u64)
     }
 
+    /// Removes every entry — tombstones included — whose path the predicate
+    /// matches, outright.
+    ///
+    /// The same repair as [`Index::forget_prefix`] for rows that are scattered
+    /// rather than under one prefix: entries that should never have been there.
+    /// Not tombstoned, deliberately — a tombstone announces a deletion, and the
+    /// peer would delete a file it was right to keep and carry the announcement
+    /// onward. A row that was a mistake is repaired by having never existed.
+    pub fn forget_matching<F>(&self, folder: FolderId, matches: F) -> Result<u64>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let doomed: Vec<String> = self
+            .scan_prefix(folder, "")?
+            .into_iter()
+            .filter(|(p, _)| matches(p))
+            .map(|(p, _)| p)
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let mut ing = self.ingest()?;
+        for path in &doomed {
+            ing.remove(folder, path)?;
+        }
+        ing.commit()?;
+        Ok(doomed.len() as u64)
+    }
+
     pub fn scan_prefix(&self, folder: FolderId, prefix: &str) -> Result<Vec<(String, FileMeta)>> {
         let txn = db_err!(self.db.begin_read())?;
         let table = db_err!(txn.open_table(FILES))?;
