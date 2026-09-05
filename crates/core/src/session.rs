@@ -470,10 +470,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
     fn audit_frame(&self, prefix: &str, answer: bool) -> Result<Frame> {
         let range = recon::Range::under(prefix);
         let claim = recon::claim_in(self.index, self.folder, range.clone())?;
+        let (files, bytes) = recon::live_in(self.index, self.folder, &range)?;
         Ok(Frame::Audit {
             prefix: prefix.to_string(),
-            files: claim.count,
-            bytes: recon::bytes_in(self.index, self.folder, &range)?,
+            files,
+            bytes,
             fingerprint: claim.fingerprint,
             answer,
         })
@@ -571,7 +572,9 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 // be comparing different questions and calling it an answer.
                 let range = recon::Range::under(&prefix);
                 let mine = recon::claim_in(self.index, self.folder, range.clone())?;
-                let mine_bytes = recon::bytes_in(self.index, self.folder, &range)?;
+                let (mine_files, mine_bytes) = recon::live_in(self.index, self.folder, &range)?;
+                // The same figure the greeting carries, so the card's "files
+                // here / files there" stays comparable after a check.
                 if prefix.is_empty() {
                     self.peer_files = files;
                     self.peer_bytes = bytes;
@@ -580,9 +583,10 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     scope: prefix.clone(),
                     // Both halves, because either alone can agree by accident:
                     // two folders of the same size are common, two folders with
-                    // the same 256-bit sum of every path and hash are not.
-                    agree: mine.count == files && mine.fingerprint == fingerprint,
-                    ours_files: mine.count,
+                    // the same 256-bit sum of every path and hash are not. The
+                    // sum covers tombstones too; the count is of live files.
+                    agree: mine_files == files && mine.fingerprint == fingerprint,
+                    ours_files: mine_files,
                     ours_bytes: mine_bytes,
                     theirs_files: files,
                     theirs_bytes: bytes,

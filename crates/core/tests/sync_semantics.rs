@@ -1284,6 +1284,48 @@ fn an_audit_tells_a_matching_count_from_a_matching_folder() {
     );
 }
 
+/// The check's count is the greeting's count: files on disk, not rows in the
+/// index. The fingerprint has to cover tombstones — two folders that disagree
+/// about a deletion are not the same — but the number shown beside it is
+/// read against "files here", and that one counts what is on disk. Measured
+/// live as "не хватает 61 412" on a card whose check line said the folders
+/// were identical, the gap being exactly the tombstones both sides held.
+#[test]
+fn an_audit_counts_files_the_way_the_greeting_does() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(60);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+
+    // A deletion, carried over: both sides now hold 59 files and a tombstone.
+    remove(&a.root, "f000.txt");
+    reindex(&a);
+    sync(&a, &b, &fs);
+    reindex(&b);
+    assert_eq!(names(&b.root).len(), 59, "the deletion did not carry");
+    assert_eq!(b.index.count_tombstones(FOLDER).unwrap(), 1);
+
+    let (sa, sb) = audit(&a, &b, &fs);
+    let va = sa.audit.expect("no verdict");
+    assert!(va.agree, "two folders that just synced do not agree");
+    assert_eq!(
+        va.ours_files, 59,
+        "the check counted the tombstone as a file"
+    );
+    assert_eq!(va.theirs_files, 59);
+    assert_eq!(sb.audit.expect("no verdict").ours_files, 59);
+    // And what the card shows as the peer's size after a check is that count.
+    assert_eq!(
+        sa.peer_files, 59,
+        "the card's files-there figure is the row count"
+    );
+    assert_eq!(sb.peer_files, 59);
+}
+
 /// Drives one audit between two peers, the way the hub does.
 fn audit(a: &Peer, b: &Peer, fs: &RealFs) -> (SessionStats, SessionStats) {
     let mut sa = Session::new(fs, &a.index, FOLDER, &a.root);

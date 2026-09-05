@@ -12,7 +12,7 @@ MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files an
 85.27 GiB to byte-identical agreement on both sides, verified by sampled
 SHA-256.
 
-Status: working and in daily use. 208 tests.
+Status: working and in daily use. 209 tests.
 
 ```
 cargo build --release
@@ -135,12 +135,13 @@ million files, resynced daily to no effect.
 yet". Before applying any of them the guard looks at everything the peer wants
 deleted in this sync and asks whether it looks like a folder being emptied
 rather than files being deleted — over 10 000 files, or over half the folder —
-and refuses the lot, loudly, on the panel of the machine whose files would go. The other machine is told too: its panel says how many deletions were held
-and why, rather than only that the folders still differ. A held batch is
-approved with one button under that banner — for that batch and that peer only,
-spent by the session that applies it — with no restart. Whatever is applied goes
-to `.syncapp/trash` first, and stays there thirty days or ten gigabytes,
-whichever runs out first.
+and refuses the lot, loudly, on the panel of the machine whose files would go.
+The other machine is told too: its panel says how many deletions were held and
+why, rather than only that the folders still differ. A held batch is approved
+with one button under that banner — for that batch and that peer only, spent by
+the session that applies it — with no restart. Whatever is applied goes to
+`.syncapp/trash` first, and stays there thirty days or ten gigabytes, whichever
+runs out first.
 
 **Killing it loses nothing.** Every write is durable before it is recorded, the
 watcher's position is saved only after the changes it covers are in the index,
@@ -200,7 +201,7 @@ peer releases one more — a peer that is answering is a peer that has room.
 cargo test
 ```
 
-208 of them, and the interesting ones are not unit tests. `SimNet` runs the
+209 of them, and the interesting ones are not unit tests. `SimNet` runs the
 protocol under reordering, duplication and partition; `SimFs` runs the applier
 against a filesystem that models crash semantics honestly; the semantics suite
 drives two real peers through real files and asserts the thing that matters —

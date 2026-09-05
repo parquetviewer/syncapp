@@ -12,7 +12,7 @@ Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrol
 Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
 Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
-Stand: läuft, täglich im Einsatz. 208 Tests.
+Stand: läuft, täglich im Einsatz. 209 Tests.
 
 ```
 cargo build --release
@@ -120,17 +120,17 @@ Rechner stimmen nicht überein, und ein Synchronisierer, der ihnen glaubt, wähl
 stillschweigend die falsche Datei. Jede Datei trägt einen Versionsvektor: A ist
 nur dann neuer als B, wenn es alles gesehen hat, was B gesehen hat, und noch
 mehr. Hat keine Seite alles von der anderen gesehen, sind die Änderungen
-**nebenläufig** — zwei Leute haben dieselbe Datei bearbeitet, ohne voneinander zu
-wissen — und kein Blick auf eine Uhr macht daraus eine Reihenfolge.
+**nebenläufig** — zwei Leute haben dieselbe Datei bearbeitet, ohne voneinander
+zu wissen — und kein Blick auf eine Uhr macht daraus eine Reihenfolge.
 
-**Ein Konflikt kommt nie in den Ordner.** Der Gewinner wird über den Inhalts-Hash
-bestimmt: willkürlich, aber **auf jedem Rechner identisch** — und genau darauf
-kommt es an. Eine Regel nach Änderungszeit ließe drei Rechner drei verschiedene
-Gewinner wählen. Die unterlegene Kopie geht nach `.syncapp/conflicts`, außerhalb
-des synchronisierten Baums, und nichts davon verbreitet sich weiter. Eine Datei
-`file.sync-conflict-2026.txt` neben dem Original würde selbst synchronisiert,
-danach hätte jedes Gerät eine Konfliktkopie, und die Kopien stünden untereinander
-im Konflikt.
+**Ein Konflikt kommt nie in den Ordner.** Der Gewinner wird über den
+Inhalts-Hash bestimmt: willkürlich, aber **auf jedem Rechner identisch** — und
+genau darauf kommt es an. Eine Regel nach Änderungszeit ließe drei Rechner drei
+verschiedene Gewinner wählen. Die unterlegene Kopie geht nach
+`.syncapp/conflicts`, außerhalb des synchronisierten Baums, und nichts davon
+verbreitet sich weiter. Eine Datei `file.sync-conflict-2026.txt` neben dem
+Original würde selbst synchronisiert, danach hätte jedes Gerät eine
+Konfliktkopie, und die Kopien stünden untereinander im Konflikt.
 
 **Maschinell erzeugte Caches bleiben lokal.** Eine `.pyc` in `__pycache__`
 schreibt Python aus der Quelle daneben, mit deren mtime im Kopf — zwei Rechner
@@ -147,24 +147,26 @@ auch nur eine angewandt wird, sieht sich die Sicherung alles an, was die
 Gegenstelle in diesem Abgleich gelöscht haben will, und fragt, ob das eher nach
 einem geleerten Ordner aussieht als nach gelöschten Dateien — über 10 000
 Dateien oder über die Hälfte des Ordners — und verweigert das Ganze, laut, im
-Panel der Maschine, deren Dateien verschwinden würden. Die andere Maschine erfährt es ebenfalls: ihr Panel sagt,
-wie viele Löschungen zurückgehalten wurden und warum, statt nur, dass die Ordner
-noch verschieden sind. Ein zurückgehaltener Stapel wird mit einem Knopf unter
-diesem Banner freigegeben — nur dieser Stapel, nur diese Gegenstelle, verbraucht
-von der Sitzung, die ihn anwendet — ohne Neustart. Was angewandt wird, geht
-zuerst nach `.syncapp/trash` und bleibt dort dreißig Tage oder zehn Gigabyte,
-je nachdem, was zuerst aufgebraucht ist.
+Panel der Maschine, deren Dateien verschwinden würden. Die andere Maschine
+erfährt es ebenfalls: ihr Panel sagt, wie viele Löschungen zurückgehalten wurden
+und warum, statt nur, dass die Ordner noch verschieden sind. Ein
+zurückgehaltener Stapel wird mit einem Knopf unter diesem Banner freigegeben —
+nur dieser Stapel, nur diese Gegenstelle, verbraucht von der Sitzung, die ihn
+anwendet — ohne Neustart. Was angewandt wird, geht zuerst nach `.syncapp/trash`
+und bleibt dort dreißig Tage oder zehn Gigabyte, je nachdem, was zuerst
+aufgebraucht ist.
 
 **Abwürgen verliert nichts.** Jeder Schreibvorgang ist dauerhaft, bevor er
 verbucht wird; die Position des Beobachters wird erst gespeichert, wenn die von
 ihr abgedeckten Änderungen im Index stehen; und eine Sitzung ist von Bauart
 wegwerfbar: alles, was sie weiß, leitet sich aus den beiden Indizes ab, also
 hinterlässt eine abgebrochene Sitzung keinen Zustand, den man reparieren müsste.
-Neu verbinden, eine frische starten, und sie leitet genau das ab, was noch fehlt.
-Teilweise übertragene Dateien bleiben erhalten und werden fortgesetzt statt neu
-begonnen. Die Crash-Suite fährt **jeden** Abbruchpunkt eines Arbeitsablaufs ab,
-zweimal — ganze Schreibvorgänge und an der Sektorgrenze zerrissene — gegen eine
-einzige Eigenschaft: *der Index behauptet nie, was er nicht beweisen kann.*
+Neu verbinden, eine frische starten, und sie leitet genau das ab, was noch
+fehlt. Teilweise übertragene Dateien bleiben erhalten und werden fortgesetzt
+statt neu begonnen. Die Crash-Suite fährt **jeden** Abbruchpunkt eines
+Arbeitsablaufs ab, zweimal — ganze Schreibvorgänge und an der Sektorgrenze
+zerrissene — gegen eine einzige Eigenschaft: *der Index behauptet nie, was er
+nicht beweisen kann.*
 
 Einen Shutdown-Handler gibt es, und er ist Höflichkeit, nicht Korrektheit: auf
 ein Signal des Systems schließt er die Verbindung, damit die Gegenstelle es
@@ -221,7 +223,7 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 cargo test
 ```
 
-208 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
+209 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
 Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt das
 Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
 Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft das,

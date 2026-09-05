@@ -96,18 +96,24 @@ pub fn claim_in(index: &Index, folder: FolderId, range: Range) -> Result<RangeCl
     Reconciler::new(index, folder).claim_for(range)
 }
 
-/// Live bytes under a range. Alongside the claim because a count and a summary
-/// answer "are these the same" and a person also wants to know how big "these"
-/// is.
-pub fn bytes_in(index: &Index, folder: FolderId, range: &Range) -> Result<u64> {
-    let mut total = 0u64;
+/// Live files under a range, and their bytes. Alongside the claim because a
+/// summary answers "are these the same" and a person also wants to know how
+/// big "these" is — in the figures the rest of the panel uses.
+///
+/// Not the claim's own count. That one covers every row, tombstones included,
+/// as the fingerprint must; set beside "files here", which counts what is on
+/// disk, it read "не хватает 61 412" about two folders the same check had
+/// just called identical — the gap being exactly the tombstones.
+pub fn live_in(index: &Index, folder: FolderId, range: &Range) -> Result<(u64, u64)> {
+    let (mut files, mut bytes) = (0u64, 0u64);
     index.for_range(folder, &range.lo, range.hi.as_deref(), |_, meta| {
         if !meta.is_deleted() {
-            total += meta.size;
+            files += 1;
+            bytes += meta.size;
         }
         Ok(())
     })?;
-    Ok(total)
+    Ok((files, bytes))
 }
 
 /// Half-open range of paths: `lo` included, `hi` excluded. `hi` of `None` runs

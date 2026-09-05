@@ -30,10 +30,12 @@ use crate::transfer;
 /// and total size to `Hello`; 5 added [`Frame::Folder`], the answer to it; 6
 /// added [`Frame::Audit`]; 7 gave it a `prefix`, so a check can be aimed at one
 /// subfolder; 8 added [`Frame::Held`], so the side whose deletions were refused
-/// is told. A peer speaking an older version would decode the new shapes as
-/// plausible nonsense, which is exactly what the version byte exists to
-/// prevent.
-pub const VERSION: u8 = 8;
+/// is told; 9 made a check's `files` the live count, as the greeting's is —
+/// the shape did not change, the meaning did, and two builds comparing a row
+/// count against a file count would call identical folders different. A peer
+/// speaking an older version would decode the new shapes as plausible
+/// nonsense, which is exactly what the version byte exists to prevent.
+pub const VERSION: u8 = 9;
 
 /// Refuses to allocate for a length a peer merely claims.
 ///
@@ -127,8 +129,9 @@ pub enum Frame {
 
     /// "Here is my whole folder in one summary. Is yours the same?"
     ///
-    /// A count and a 256-bit sum over every entry's path and content, which two
-    /// folders match on exactly when they hold the same files. It exists so the
+    /// A count of live files and a 256-bit sum over every entry's path and
+    /// content — tombstones included, so two folders match on it exactly when
+    /// they hold the same files *and* agree on what was deleted. It exists so the
     /// question "are these actually in sync" has an answer that does not depend
     /// on either side's bookkeeping: not a file count, which agrees by
     /// coincidence; not the tail of a session, which describes a moment already
