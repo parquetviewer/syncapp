@@ -67,6 +67,21 @@ impl Drop for Walk {
 /// `threads` of 0 means one per logical CPU. Phase 0 found no benefit beyond
 /// that on cold reads — the drive is the limit, not concurrency (§3).
 pub fn walk(root: &Path, threads: usize) -> Walk {
+    walk_with(root, threads, None)
+}
+
+/// [`walk`], pruning anything the folder's `.syncignore` matches.
+///
+/// Pruning here rather than filtering afterwards is the point: an ignored
+/// `.git/` holds hundreds of thousands of objects, and not descending is the
+/// difference between a rule that costs a name check and one that still walks
+/// the tree it exists to skip. The scanner filters again on its side —
+/// entries reach it from watcher feeds too, which never pass through here.
+pub fn walk_with(
+    root: &Path,
+    threads: usize,
+    rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
+) -> Walk {
     let (tx, rx) = sync_channel::<ScanEntry>(QUEUE);
     let stats = Arc::new(WalkStats::default());
     let root = root.to_path_buf();
@@ -87,7 +102,27 @@ pub fn walk(root: &Path, threads: usize) -> Walk {
             // just removed, so syncing it would hand every peer back the file
             // that was deleted, and quarantined conflict losers would be
             // re-shared as though they had won.
-            .filter_entry(|e| !(e.depth() == 1 && e.file_name() == crate::CONTROL_DIR))
+            .filter_entry({
+                let root = root.clone();
+                move |e| {
+                    if e.depth() == 1 && e.file_name() == crate::CONTROL_DIR {
+                        return false;
+                    }
+                    let Some(rules) = &rules else { return true };
+                    if e.depth() == 0 {
+                        return true; // the root itself is never a rule's subject
+                    }
+                    let Ok(rel) = e.path().strip_prefix(&root) else {
+                        return true;
+                    };
+                    let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                    if is_dir {
+                        !rules.matches_dir(rel)
+                    } else {
+                        !rules.matches(&rel.to_string_lossy().replace('\\', "/"))
+                    }
+                }
+            })
             .build_parallel()
             .run(|| {
                 let tx: SyncSender<ScanEntry> = tx.clone();

@@ -22,7 +22,7 @@ use crate::fs::{FileSystem, Result};
 /// protocol level, from a peer whose disk was unmounted, whose folder was moved,
 /// or whose user made a mistake ten seconds ago. Pausing costs a confirmation.
 /// Not pausing costs the folder, on every device.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeletionGuard {
     /// Absolute count above which a batch is held.
     pub max_files: u64,
@@ -85,7 +85,7 @@ impl DeletionGuard {
         if deletions >= self.max_files {
             return Verdict::Hold {
                 reason: format!(
-                    "{deletions} deletions in one batch, at or above the limit of {}",
+                    "{deletions} deletions in one sync, at or above the limit of {}",
                     self.max_files
                 ),
             };
@@ -97,7 +97,7 @@ impl DeletionGuard {
             if fraction >= self.max_fraction {
                 return Verdict::Hold {
                     reason: format!(
-                        "{deletions} of {folder_total} files ({:.1}%), at or above the limit of {:.1}%",
+                        "{deletions} of {folder_total} files ({:.1}%) in one sync, at or above the limit of {:.1}%",
                         fraction * 100.0,
                         self.max_fraction * 100.0
                     ),

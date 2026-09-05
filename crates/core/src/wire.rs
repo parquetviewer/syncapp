@@ -29,10 +29,11 @@ use crate::transfer;
 /// the deleted-content hash to `BundledFile`; 4 added the sender's file count
 /// and total size to `Hello`; 5 added [`Frame::Folder`], the answer to it; 6
 /// added [`Frame::Audit`]; 7 gave it a `prefix`, so a check can be aimed at one
-/// subfolder. A peer speaking an older version would decode the new shapes as
+/// subfolder; 8 added [`Frame::Held`], so the side whose deletions were refused
+/// is told. A peer speaking an older version would decode the new shapes as
 /// plausible nonsense, which is exactly what the version byte exists to
 /// prevent.
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 /// Refuses to allocate for a length a peer merely claims.
 ///
@@ -148,6 +149,16 @@ pub enum Frame {
         answer: bool,
     },
 
+    /// "I refused to apply this many of your deletions." Nothing was deleted.
+    ///
+    /// The deletion guard holds a batch that looks like an accident, and it
+    /// holds it on the machine whose files would go — which is the machine
+    /// *not* being watched: the button was pressed on the other one, and its
+    /// panel could only report that the folders still differ. Measured live as
+    /// "различаются" after every sync, with the reason sitting in a log on the
+    /// other side of the room. Sent with the running total whenever it grows.
+    Held { deletions: u64, reason: String },
+
     /// Nothing further from this side.
     Done,
 
@@ -169,6 +180,7 @@ impl Frame {
             Frame::Blocks { .. } => "blocks",
             Frame::Folder { .. } => "folder",
             Frame::Audit { .. } => "audit",
+            Frame::Held { .. } => "held",
             Frame::Done => "done",
             Frame::Error(_) => "error",
         }

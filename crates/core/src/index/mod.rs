@@ -216,8 +216,13 @@ impl FileMeta {
     /// Phase 0's rule: never rehash unless this tuple moved (§3). Reading a
     /// cold small file costs ~190 µs against ~0.9 µs to stat it, so the whole
     /// scanner design rests on this comparison being trusted.
+    ///
+    /// A tombstone never looks unchanged: a file that exists at a path the
+    /// index has as deleted is a revival, however its stat tuple compares to
+    /// the moment of the deletion, and it has to be read and versioned as one.
     pub fn looks_unchanged(&self, size: u64, mtime_ns: i64, file_id: FileId) -> bool {
-        self.size == size
+        !self.is_deleted()
+            && self.size == size
             && self.mtime_ns == mtime_ns
             && (self.file_id == file_id || self.file_id == 0 || file_id == 0)
     }

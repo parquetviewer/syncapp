@@ -263,7 +263,18 @@ impl IndexSide<'_> {
                     // nobody touched. Nobody knows where a file came from the
                     // first time it is seen, so the honest history is an empty
                     // one.
-                    let changed = p.priors[i].is_some_and(|m| m.content_hash != h);
+                    //
+                    // A file back at a tombstoned path is an edit whatever its
+                    // bytes. The tombstone remembers the hash it removed so a
+                    // peer can honour that deletion against exactly those
+                    // bytes — and a revival with the same bytes that did not
+                    // outrank the tombstone was honoured straight back into
+                    // the trash. Measured live: ten thousand files restored
+                    // on one machine, and that machine agreeing to delete them
+                    // all again on the other's echo of its own deletion,
+                    // stopped only by the guard.
+                    let changed =
+                        p.priors[i].is_some_and(|m| m.is_deleted() || m.content_hash != h);
                     if changed {
                         self.st.edited += 1;
                         let mut vv = p.histories[i].clone();
@@ -331,6 +342,10 @@ pub struct Scanner<'a> {
     folder: FolderId,
     batch: usize,
     device: PeerId,
+    /// User rules from the folder's `.syncignore`, if it has one. Matching
+    /// paths never enter the index — same treatment, and for the same
+    /// reasons, as [`crate::versions::is_regenerable`], but user-defined.
+    rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -340,7 +355,21 @@ impl<'a> Scanner<'a> {
             folder,
             batch: crate::index::DEFAULT_INGEST_BATCH,
             device: PeerId([0u8; 32]),
+            rules: None,
         }
+    }
+
+    /// The folder's `.syncignore` rules, when it has any.
+    pub fn rules(
+        mut self,
+        rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
+    ) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    fn ignored(&self, rel: &str) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.matches(rel))
     }
 
     /// Whose edits these are.
@@ -413,6 +442,16 @@ impl<'a> Scanner<'a> {
         // avoid.
         const CHUNK: usize = 1024;
 
+        // Rules first, sweep later: every matching entry still in the index
+        // is *forgotten* — removed without a tombstone — before the walk's
+        // absence of it can look like a deletion. This is what makes turning
+        // a rule on over a live folder safe: nothing about it propagates.
+        if let Some(rules) = &self.rules {
+            let rules = std::sync::Arc::clone(rules);
+            self.index
+                .forget_matching(self.folder, move |p| rules.matches(p))?;
+        }
+
         let generation = self.index.next_generation(self.folder)?;
         let mut side = self.side(generation)?;
         // Machine-generated caches never enter the index — not indexed, not
@@ -424,7 +463,7 @@ impl<'a> Scanner<'a> {
             &mut side,
             entries
                 .into_iter()
-                .filter(|e| !crate::versions::is_regenerable(&e.path)),
+                .filter(|e| !crate::versions::is_regenerable(&e.path) && !self.ignored(&e.path)),
             &hash,
             CHUNK,
         )?;
@@ -468,7 +507,15 @@ impl<'a> Scanner<'a> {
         // keeping conflicts outside the folder exists to prevent.
         let gone: Vec<String> = gone
             .iter()
-            .filter(|p| !crate::walk::is_control_path(p) && !crate::versions::is_regenerable(p))
+            .filter(|p| {
+                !crate::walk::is_control_path(p)
+                    && !crate::versions::is_regenerable(p)
+                    // An ignored path that vanished is not a deletion — it was
+                    // never the engine's to report. Without this, deleting a
+                    // local `.git` branch file would tombstone it and reach
+                    // into every peer's `.git`.
+                    && !self.ignored(p)
+            })
             .cloned()
             .collect();
         let gone = &gone[..];
@@ -501,7 +548,9 @@ impl<'a> Scanner<'a> {
         run_pipeline(
             &mut side,
             present.into_iter().filter(|e| {
-                !crate::walk::is_control_path(&e.path) && !crate::versions::is_regenerable(&e.path)
+                !crate::walk::is_control_path(&e.path)
+                    && !crate::versions::is_regenerable(&e.path)
+                    && !self.ignored(&e.path)
             }),
             &hash,
             CHUNK,

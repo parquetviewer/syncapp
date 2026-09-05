@@ -165,6 +165,19 @@ pub struct Audit {
     pub theirs_bytes: u64,
 }
 
+/// What the peer said when it refused this side's deletions.
+///
+/// Kept beside the audit for the same reason: the thing that shows it — a
+/// panel on the machine whose button started the sync — is not the thing that
+/// ran the conversation, and without this it can only say the folders differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerHold {
+    /// How many of our deletions the peer has refused so far.
+    pub deletions: u64,
+    /// The guard's own words for why.
+    pub reason: String,
+}
+
 /// How many conflicting paths a session remembers. The counter keeps counting
 /// past this; the list is a sample large enough to act on and bounded so a
 /// pathological session cannot grow the panel without limit.
@@ -188,6 +201,10 @@ pub struct SessionStats {
     pub deletions_applied: u64,
     /// Deletions the guard refused to apply. Nothing was removed.
     pub deletions_held: u64,
+    /// Deletions of ours the *peer's* guard refused, and why — from its
+    /// [`Frame::Held`]. Carried, not summed: it describes the peer's answer to
+    /// the batch it last saw.
+    pub peer_held: Option<PeerHold>,
     /// Paths where neither side's history dominated and a winner had to be
     /// picked. The number worth watching: a healthy folder produces none.
     pub conflicts: u64,
@@ -268,6 +285,12 @@ pub struct Session<'a, F: FileSystem> {
     backlog: std::collections::VecDeque<Frame>,
     /// Why a batch of deletions was refused, if one was.
     held: Option<String>,
+    /// The held count the peer has been told, so it hears each increase once.
+    announced_held: u64,
+    /// Deletions the peer has propagated and this side has agreed to, waiting
+    /// for the end of the session to be applied as one. See
+    /// [`Session::apply_deletions`] for why none of them goes early.
+    deferred_deletions: Vec<(String, VersionVector)>,
     stats: SessionStats,
     greeted: bool,
     /// This side has nothing further to ask for and has said so.
@@ -288,15 +311,23 @@ pub struct Session<'a, F: FileSystem> {
     /// peer spoke first silenced the other halfway through its own fetching and
     /// only one folder converged.
     peer_done: bool,
+    /// The folder's `.syncignore`, loaded once per session so both directions
+    /// of the exchange agree with the scanner about what does not exist.
+    rules: Option<crate::ignore_rules::IgnoreRules>,
 }
 
 impl<'a, F: FileSystem> Session<'a, F> {
     pub fn new(fs: &'a F, index: &'a Index, folder: FolderId, root: impl Into<PathBuf>) -> Self {
+        let root: PathBuf = root.into();
+        // Loaded here rather than handed in: every caller would pass the same
+        // thing, and the one that forgot would accept paths the scanner
+        // refuses — exactly the asymmetry the rules exist to close.
+        let rules = crate::ignore_rules::IgnoreRules::load(&root);
         Self {
             fs,
             index,
             folder,
-            root: root.into(),
+            root,
             phase: Phase::Greeting,
             recon: Reconciler::new(index, folder),
             scope: recon::Range::all(),
@@ -308,13 +339,20 @@ impl<'a, F: FileSystem> Session<'a, F> {
             send_only: false,
             backlog: std::collections::VecDeque::new(),
             held: None,
+            announced_held: 0,
+            deferred_deletions: Vec::new(),
             stats: SessionStats::default(),
             greeted: false,
             local_done: false,
             peer_files: 0,
             peer_bytes: 0,
             peer_done: false,
+            rules,
         }
+    }
+
+    fn ignored(&self, rel: &str) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.matches(rel))
     }
 
     pub fn stats(&self) -> SessionStats {
@@ -337,6 +375,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
     pub fn deletion_guard(mut self, guard: DeletionGuard) -> Self {
         self.guard = guard;
         self
+    }
+
+    /// The guard this session runs under. For the hub, which needs to know
+    /// whether a session it is retiring was the one an approval was given to.
+    pub fn guard(&self) -> DeletionGuard {
+        self.guard
     }
 
     /// Serve this folder and never write to it.
@@ -507,6 +551,15 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 Vec::new()
             }
 
+            // The peer's guard refused some of our deletions. Nothing to do
+            // about it here — the decision is the other machine's to make —
+            // but it is the answer to "why do the folders still differ", and
+            // it has to reach the panel on this side.
+            Frame::Held { deletions, reason } => {
+                self.stats.peer_held = Some(PeerHold { deletions, reason });
+                Vec::new()
+            }
+
             Frame::Audit {
                 prefix,
                 files,
@@ -580,7 +633,9 @@ impl<'a, F: FileSystem> Session<'a, F> {
 
             Frame::Bundle(bundle) => {
                 self.absorb_bundle(bundle)?;
-                self.finish_if_idle()
+                let mut out = self.finish_if_idle()?;
+                out.extend(self.announce_hold());
+                out
             }
 
             Frame::BlockMap {
@@ -595,12 +650,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 match self.decide(&path, &their_hash, None, &version)? {
                     Verdict::Skip => {
                         self.need.remove(&path);
-                        self.finish_if_idle()
+                        self.finish_if_idle()?
                     }
                     Verdict::Keep(vv) => {
                         self.index_version(&path, &vv)?;
                         self.need.remove(&path);
-                        self.finish_if_idle()
+                        self.finish_if_idle()?
                     }
                     Verdict::Take { merged, quarantine } => {
                         let receiver = Receiver::new(self.fs, &self.root);
@@ -617,7 +672,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                             // Every block already on disk, between the old
                             // version and whatever an earlier session staged.
                             self.assemble(&path, &blocks)?;
-                            self.finish_if_idle()
+                            self.finish_if_idle()?
                         } else {
                             self.pending_blocks.insert(path.clone(), blocks);
                             vec![Frame::WantBlocks {
@@ -674,7 +729,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 }
                 // Otherwise it was never asked for, or the file is already
                 // assembled and this is a duplicate. Both are ordinary.
-                self.finish_if_idle()
+                self.finish_if_idle()?
             }
 
             // "Nothing more from me" — not "we are finished". This side may
@@ -690,7 +745,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// Reconciliation is settled; start asking for what this side lacks.
     fn begin_fetch(&mut self) -> Result<Vec<Frame>> {
         self.phase = Phase::Fetching;
-        Ok(self.next_wave())
+        self.next_wave()
     }
 
     /// Asks for the next [`FETCH_WAVE`] paths this side lacks.
@@ -704,12 +759,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
     ///
     /// Recomputed from the divergence each time rather than snapshotted once,
     /// so items a late reconciliation chunk adds are picked up by a later wave.
-    fn next_wave(&mut self) -> Vec<Frame> {
+    fn next_wave(&mut self) -> Result<Vec<Frame>> {
         // A source folder asks for nothing, and says so at once. Reconciliation
         // still ran, so the peer knows what this side holds and can fetch it —
         // only the return direction is closed.
         if self.send_only {
-            return self.say_done();
+            return Ok(self.say_done());
         }
         let mut paths: Vec<String> = Vec::new();
         for (path, hash) in &self.recon.divergence().theirs {
@@ -725,6 +780,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
             if versions::is_regenerable(path) {
                 continue;
             }
+            // Same for anything the folder's `.syncignore` names: the scanner
+            // here would refuse it, so fetching it only feeds the quarantine.
+            if self.ignored(path) {
+                continue;
+            }
             self.need.insert(path.clone(), *hash);
             self.requested.insert(path.clone());
             paths.push(path.clone());
@@ -733,11 +793,18 @@ impl<'a, F: FileSystem> Session<'a, F> {
 
         if paths.is_empty() {
             if self.need.is_empty() && self.pending_blocks.is_empty() {
-                return self.say_done();
+                // Everything asked for has landed, and nothing is left to ask
+                // for: the deletions among it are judged and applied now, as
+                // one whole. See `apply_deletions` for why not sooner.
+                let deferred = std::mem::take(&mut self.deferred_deletions);
+                self.apply_deletions(&deferred)?;
+                let mut out = self.announce_hold();
+                out.extend(self.say_done());
+                return Ok(out);
             }
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        vec![Frame::Want { paths }]
+        Ok(vec![Frame::Want { paths }])
     }
 
     /// Serves what the peer asked for: deletions and small files bundled, large
@@ -814,12 +881,14 @@ impl<'a, F: FileSystem> Session<'a, F> {
         Ok(out)
     }
 
-    /// Decides what to do with each file in a bundle, then applies the lot.
+    /// Decides what to do with each file in a bundle, then applies the writes
+    /// and sets the deletions aside for the end of the session.
     ///
-    /// Deletions are collected rather than applied one at a time, so the
-    /// deletion guard sees the whole batch. A peer whose folder was wiped sends
-    /// the wipe as a stream of ordinary-looking deletions, and checking them
-    /// individually would wave every one of them through.
+    /// Deletions are collected across the whole session rather than applied as
+    /// they arrive, so the deletion guard sees everything the peer wants gone
+    /// before any of it goes. A peer whose folder was wiped sends the wipe as
+    /// a stream of ordinary-looking deletions, and checking each bundle on its
+    /// own waved the wipe through one bundle at a time.
     fn absorb_bundle(&mut self, bundle: transfer::Bundle) -> Result<()> {
         let mut writes: Vec<FileSpec> = Vec::new();
         let mut written_versions: Vec<(String, VersionVector)> = Vec::new();
@@ -855,7 +924,15 @@ impl<'a, F: FileSystem> Session<'a, F> {
 
         self.write_durably(&writes)?;
         self.record_versions(&written_versions)?;
-        self.apply_deletions(&deletions)
+        if self.local_done {
+            // A straggler: asked for after this side's goodbye, when the whole
+            // had already been judged and applied. Judged on its own, with
+            // what went before it counted in.
+            self.apply_deletions(&deletions)
+        } else {
+            self.deferred_deletions.extend(deletions);
+            Ok(())
+        }
     }
 
     /// Rebuilds a large file from its blocks and puts it in place.
@@ -915,6 +992,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
         // [`versions::is_regenerable`]; the scanner refuses these too, so this
         // guard only fires against a peer running an older build.
         if versions::is_regenerable(path) {
+            return Ok(Verdict::Skip);
+        }
+        // User-ignored paths never cross either, whatever a peer running a
+        // build without the rules — or without the `.syncignore` yet — offers.
+        if self.ignored(path) {
             return Ok(Verdict::Skip);
         }
         let Some(meta) = self.index.get(self.folder, path)? else {
@@ -1058,21 +1140,41 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// **The guard first.** A peer whose folder was emptied — by a bad mount, a
     /// wrong path, a mistake — propagates that as a large batch of perfectly
     /// ordinary deletions, and applying them is how one machine's accident
-    /// becomes everyone's. When the guard holds a batch, nothing is deleted and
+    /// becomes everyone's. When the guard holds, nothing is deleted and
     /// nothing is recorded, so the next session sees the same divergence and
     /// holds it again rather than forgetting.
+    ///
+    /// **Once, at the end, with everything.** The guard used to run per bundle
+    /// on a running total, and it held the bundle that crossed the line and
+    /// everything after it — having already applied everything before it. A
+    /// wipe went through in slices: the first ten thousand in one sync, the
+    /// next ten thousand in the sync after, held only ever at the tail.
+    /// Measured live as 9 403 deletions applied and 7 000 held in one sync,
+    /// then the 7 000 applied without a question in the next. Judging the
+    /// divergence up front does not work either: reconciliation frames are
+    /// split, and the list is still growing when fetching begins. So the
+    /// deletions wait, and are judged when the last bundle has landed — the
+    /// one moment the whole of what the peer wants gone is known.
     ///
     /// **The trash second.** A deleted file is recoverable for thirty days.
     fn apply_deletions(&mut self, deletions: &[(String, VersionVector)]) -> Result<()> {
         if deletions.is_empty() {
             return Ok(());
         }
-        let total = self.index.count(self.folder)?;
-        // Cumulative across the session, not per bundle: a folder being wiped
-        // arrives as a stream of bundles, and checking each on its own would
-        // wave the whole wipe through a hundred files at a time.
-        let attempted = self.stats.deletions_applied + deletions.len() as u64;
-        if let GuardVerdict::Hold { reason } = self.guard.check(attempted, total) {
+        // Counted with whatever this session already applied — a straggler
+        // after the goodbye is judged as part of the same sync, not on its
+        // own — and refused outright once anything has been refused.
+        let verdict = match &self.held {
+            Some(reason) => GuardVerdict::Hold {
+                reason: reason.clone(),
+            },
+            None => {
+                let total = self.index.count(self.folder)?;
+                let attempted = self.stats.deletions_applied + deletions.len() as u64;
+                self.guard.check(attempted, total)
+            }
+        };
+        if let GuardVerdict::Hold { reason } = verdict {
             self.stats.deletions_held += deletions.len() as u64;
             self.held = Some(reason);
             return Ok(());
@@ -1084,6 +1186,13 @@ impl<'a, F: FileSystem> Session<'a, F> {
         let now = crate::index::now_ns();
 
         for (path, version) in deletions {
+            // A peer that tombstoned an ignored path — an older build, or one
+            // scanned before the rule landed — must not reach into ours: the
+            // whole point of ignoring `.git/` is that no machine edits it on
+            // another's say-so.
+            if self.ignored(path) {
+                continue;
+            }
             // Remembered before it goes: a tombstone that knows the bytes it
             // removed can defend the deletion against a divergent history.
             let was = ing
@@ -1100,6 +1209,23 @@ impl<'a, F: FileSystem> Session<'a, F> {
         }
         ing.commit()?;
         Ok(())
+    }
+
+    /// Tells the peer its deletions were refused here, once per increase of
+    /// the held count and with the running total.
+    ///
+    /// The hold happens on the machine whose files would go; the person who
+    /// pressed the button is at the other one, and until this crossed the wire
+    /// their panel could only say the folders still differed.
+    fn announce_hold(&mut self) -> Vec<Frame> {
+        if self.stats.deletions_held <= self.announced_held {
+            return Vec::new();
+        }
+        self.announced_held = self.stats.deletions_held;
+        vec![Frame::Held {
+            deletions: self.stats.deletions_held,
+            reason: self.held.clone().unwrap_or_default(),
+        }]
     }
 
     fn index_version(&self, path: &str, vv: &VersionVector) -> Result<()> {
@@ -1175,13 +1301,13 @@ impl<'a, F: FileSystem> Session<'a, F> {
             .unwrap_or(0)
     }
 
-    fn finish_if_idle(&mut self) -> Vec<Frame> {
+    fn finish_if_idle(&mut self) -> Result<Vec<Frame>> {
         if self.need.is_empty() && self.pending_blocks.is_empty() {
             // The wave is complete; ask for the next one. `next_wave` says Done
             // when there is nothing left to ask for.
             self.next_wave()
         } else {
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 

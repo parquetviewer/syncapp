@@ -12,7 +12,7 @@ MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files an
 85.27 GiB to byte-identical agreement on both sides, verified by sampled
 SHA-256.
 
-Status: working and in daily use. 197 tests.
+Status: working and in daily use. 208 tests.
 
 ```
 cargo build --release
@@ -55,7 +55,7 @@ knows: how many files are indexed, which peers are reachable, what is moving and
 how fast, whole-folder progress rather than progress through the current wave,
 and a tail of what happened.
 
-Four things there can act:
+Six things there can act:
 
 - **Sync** — checks there is a peer to talk to, then asks for one sync. When
   the transfer finishes, the daemon re-runs the Check comparison and the button
@@ -68,16 +68,21 @@ Four things there can act:
   fingerprint over every path and content hash, and they match exactly when the
   folders hold the same files. Moves nothing. A count agrees by coincidence;
   this does not.
-- **A subfolder** — type one into the field and both buttons work on that alone.
-  A folder something writes to all day never reports agreement, and the question
-  a person has is usually about the part they were just working in.
+- **A subfolder** — pick one with the folder button and both buttons work on
+  that alone. A folder something writes to all day never reports agreement, and
+  the question a person has is usually about the part they were just working in.
 - **The conflict count** — click it to see which files conflicted and where the
   copy that lost is sitting.
+- **Held deletions** — a batch the guard refused shows as a banner with a
+  button that lets exactly that batch through, on the machine whose files they
+  are. The other machine's panel says the batch was held, and why.
 
-Both write paths are guarded by a token generated per run and baked into the
+The write routes are guarded by a token generated per run and baked into the
 page the daemon itself serves, so the buttons work with no ceremony and a
-request from anywhere else gets a 403. Nothing on the panel can delete a file or
-reconfigure a folder.
+request from anywhere else gets a 403. Nothing on the panel can reconfigure a
+folder, and the one thing that can remove a file — letting a held deletion
+through — removes only what the other machine already deleted, only when a
+person at this machine says so, and only into `.syncapp/trash`.
 
 The panel's own labels are in Russian; the names above are what the buttons do.
 Everything else — code, comments, documentation — is in English.
@@ -127,11 +132,15 @@ million files, resynced daily to no effect.
 
 **Deletions propagate, and are guarded.** A deleted file leaves a tombstone, so
 "this peer deleted it" is distinguishable from "this peer has not received it
-yet". Before applying a batch the guard asks whether it looks like a folder
-being emptied rather than files being deleted — over 10 000 files, or over half
-the folder — and refuses, loudly, on the panel. Whatever is applied goes to
-`.syncapp/trash` first, and stays there thirty days or ten gigabytes, whichever
-runs out first.
+yet". Before applying any of them the guard looks at everything the peer wants
+deleted in this sync and asks whether it looks like a folder being emptied
+rather than files being deleted — over 10 000 files, or over half the folder —
+and refuses the lot, loudly, on the panel of the machine whose files would go. The other machine is told too: its panel says how many deletions were held
+and why, rather than only that the folders still differ. A held batch is
+approved with one button under that banner — for that batch and that peer only,
+spent by the session that applies it — with no restart. Whatever is applied goes
+to `.syncapp/trash` first, and stays there thirty days or ten gigabytes,
+whichever runs out first.
 
 **Killing it loses nothing.** Every write is durable before it is recorded, the
 watcher's position is saved only after the changes it covers are in the index,
@@ -180,7 +189,7 @@ peer releases one more — a peer that is answering is a peer that has room.
 | `--once` | Sync once and exit. The other half. |
 | `--send-only` | Serve this folder and never write to it. For a source folder whose owner must be able to trust that syncing cannot change it. |
 | `--addr <id>=<ip:port>` | Where a peer is, when discovery cannot say. |
-| `--force-deletions` | Apply a batch the guard held, for this run only. Restart with it, let it apply, restart without. |
+| `--force-deletions` | Apply whatever the guard holds, for this run only and without asking. The button under the panel's banner is the usual way; this is for a machine with no browser. |
 | `--ui-port <n>` | Panel port. Falls back to a free one, so two daemons on one machine both get a panel. |
 
 `syncapp <command> --help` has the rest, and says why rather than only what.
@@ -191,7 +200,7 @@ peer releases one more — a peer that is answering is a peer that has room.
 cargo test
 ```
 
-197 of them, and the interesting ones are not unit tests. `SimNet` runs the
+208 of them, and the interesting ones are not unit tests. `SimNet` runs the
 protocol under reordering, duplication and partition; `SimFs` runs the applier
 against a filesystem that models crash semantics honestly; the semantics suite
 drives two real peers through real files and asserts the thing that matters —

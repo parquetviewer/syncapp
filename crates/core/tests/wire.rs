@@ -38,6 +38,10 @@ fn every_frame_survives_a_round_trip() {
         bytes: 98_573_221_888,
     });
     roundtrip(Frame::Done);
+    roundtrip(Frame::Held {
+        deletions: 10_080,
+        reason: "10080 deletions in one batch, at or above the limit of 10000".into(),
+    });
     roundtrip(Frame::Error("something went wrong".into()));
     roundtrip(Frame::Want {
         paths: vec!["a/b.txt".into(), "c.bin".into()],

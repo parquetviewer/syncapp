@@ -422,3 +422,137 @@ fn a_greeting_behind_its_own_reconciliation_still_finishes() {
         "a's hub is holding an unfinished session; the daemon stalls on this"
     );
 }
+
+/// A check that follows a sync has to finish — the panel's "готово" is now
+/// that check, and it holds its verdict until the check's goodbye lands.
+///
+/// On the answering side the check arrives at the session the sync left
+/// behind: finished, and kept on purpose. That session had already said Done
+/// and would not say it twice, so it answered the check without a goodbye and
+/// the asking side sat waiting for one. Measured live on the Windows/macOS
+/// pair as every button press ending in "сессия зависла" two minutes later,
+/// with the two folders in agreement the whole time.
+#[test]
+fn an_audit_after_a_finished_sync_still_finishes() {
+    let fs = RealFs::new();
+    let net = SimNet::new(5);
+    let (a, b) = (peer("a", &net), peer("b", &net));
+    put(&a.root, &[("one.txt", b"1")]);
+    reindex(&a);
+    reindex(&b);
+
+    let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+    let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root);
+    hb.sync_with(&b.net, a.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    assert_eq!(names(&b.root).len(), 1);
+    assert!(ha.idle() && hb.idle(), "the sync itself did not finish");
+
+    // The same peer, asked again — only whether the folders agree this time.
+    hb.audit_with(&b.net, a.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+    assert!(
+        hb.idle(),
+        "the asking side never heard the answer's goodbye; the daemon stalls on this"
+    );
+    assert!(
+        ha.idle(),
+        "the answering side is holding an unfinished session"
+    );
+    let asked = hb
+        .session_stats(&a.device)
+        .and_then(|s| s.audit)
+        .expect("the asking side got no verdict");
+    assert!(asked.agree, "two folders that just synced do not agree");
+    let answered = ha
+        .peer_totals(&b.device)
+        .audit
+        .expect("the answering side kept no verdict");
+    assert!(answered.agree);
+}
+
+/// A batch the guard refused can be let through from the holding side
+/// without restarting anything: the approval is bounded to that batch, spent
+/// by the session that deletes under it, and the note the other side received
+/// is withdrawn once the deletions have landed.
+///
+/// Before this the only way past a hold was `--force-deletions` — a restart of
+/// a daemon that launchd or the Startup folder had started, on the machine
+/// that was not being watched. Measured live as 10 080 deletions of a folder
+/// that had genuinely been removed, held on every sync, and "различаются"
+/// with no explanation on the panel that was.
+#[test]
+fn an_approved_hold_is_applied_by_the_next_session_and_then_spent() {
+    use syncapp_core::safety::DeletionGuard;
+
+    let fs = RealFs::new();
+    let net = SimNet::new(9);
+    let (a, b) = (peer("a", &net), peer("b", &net));
+    let files: Vec<(String, Vec<u8>)> = (0..30)
+        .map(|i| (format!("f{i:02}.txt"), format!("body {i}").into_bytes()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_slice()))
+        .collect();
+    put(&a.root, &refs);
+    reindex(&a);
+    reindex(&b);
+
+    // A brake that trips at five, so a folder of thirty can trip it.
+    let guard = DeletionGuard::new(5, 1.1);
+    let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root).deletion_guard(guard);
+    let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root).deletion_guard(guard);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    assert_eq!(names(&b.root).len(), 30, "the first sync did not converge");
+
+    // a deletes eight files — more than the brake lets through unasked.
+    for i in 0..8 {
+        std::fs::remove_file(walk::full_path(&a.root, &format!("f{i:02}.txt"))).unwrap();
+    }
+    reindex(&a);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+    assert_eq!(names(&b.root).len(), 30, "b deleted without asking");
+    let held = hb.drain_held();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].peer, a.device);
+    assert_eq!(held[0].deletions, 8);
+    let told = ha
+        .peer_totals(&b.device)
+        .peer_held
+        .expect("a was not told its deletions were held");
+    assert_eq!(told.deletions, 8);
+    assert_eq!(hb.allowed_deletions(&a.device), None);
+
+    // A person at b looks at the batch and says it is meant.
+    hb.allow_deletions(a.device, held[0].deletions);
+    assert_eq!(hb.allowed_deletions(&a.device), Some(8));
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+    assert_eq!(
+        names(&b.root).len(),
+        22,
+        "the approved deletions were not applied"
+    );
+    assert!(
+        hb.drain_held().is_empty(),
+        "held again after being approved"
+    );
+    assert!(
+        ha.peer_totals(&b.device).peer_held.is_none(),
+        "the note outlived the hold it described"
+    );
+    // Spent: the next batch is judged by the brake again, not waved through
+    // on the strength of this one.
+    assert_eq!(
+        hb.allowed_deletions(&a.device),
+        None,
+        "the approval survived the session that used it"
+    );
+    assert!(ha.idle() && hb.idle());
+}

@@ -256,6 +256,98 @@ fn a_folder_wiped_on_one_peer_is_held_rather_than_propagated() {
     assert_eq!(names(&b.root).len(), 60);
 }
 
+/// The side whose deletions were refused is told so, in the guard's words.
+///
+/// The hold happens on the machine whose files would go, and the person who
+/// pressed the button is at the other one. Measured live: "папки различаются"
+/// after every sync on the machine being watched, and the reason in a log on
+/// the machine that was not.
+#[test]
+fn a_held_batch_is_announced_to_the_peer_whose_deletions_they_were() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(60);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    let (sa, _) = sync(&a, &b, &fs);
+    assert!(
+        sa.peer_held.is_none(),
+        "nothing was held, nothing to announce"
+    );
+    reindex(&b);
+
+    for (name, _) in &files {
+        remove(&a.root, name);
+    }
+    reindex(&a);
+    let (sa, sb) = sync(&a, &b, &fs);
+
+    assert!(sb.deletions_held > 0);
+    let note = sa
+        .peer_held
+        .expect("a was never told its deletions were held");
+    assert_eq!(
+        note.deletions, sb.deletions_held,
+        "the count announced is the count held"
+    );
+    assert!(
+        note.reason.contains("at or above the limit"),
+        "the guard's own reason should cross: {}",
+        note.reason
+    );
+}
+
+/// A wipe is judged whole, before any of it is applied — not slice by slice.
+///
+/// The guard used to check a running total: everything before the batch that
+/// crossed the line was applied, that batch and the rest were held, and the
+/// next session started its count from zero and applied the next slice. A
+/// folder of any size emptied itself in ten-thousand-file steps, one sync at
+/// a time. Measured live as 9 403 deletions applied and 7 000 held in one
+/// sync, then the 7 000 applied without a question in the next.
+#[test]
+fn a_wipe_wider_than_one_wave_is_held_whole() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(1_300);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+    assert_eq!(
+        names(&b.root).len(),
+        1_300,
+        "the first sync did not converge"
+    );
+
+    // More deletions than one fetch wave carries, against a brake set just
+    // above a wave: the first wave alone is under the limit, the whole is not.
+    for (name, _) in files.iter().take(1_100) {
+        remove(&a.root, name);
+    }
+    reindex(&a);
+    let guard = DeletionGuard::new(1_050, 1.1);
+    let (_, sb) = sync_with(&a, &b, &fs, guard);
+
+    assert_eq!(
+        sb.deletions_applied, 0,
+        "the first wave of a held wipe was applied"
+    );
+    assert_eq!(sb.deletions_held, 1_100, "the whole wipe should be held");
+    assert_eq!(names(&b.root).len(), 1_300);
+
+    // And the next session does not start counting from zero.
+    reindex(&b);
+    let (_, sb) = sync_with(&a, &b, &fs, guard);
+    assert_eq!(
+        sb.deletions_applied, 0,
+        "the second session let a slice through"
+    );
+    assert_eq!(names(&b.root).len(), 1_300);
+}
+
 /// Re-creating a deleted file is an ordinary edit, not a fight with the
 /// tombstone.
 #[test]
@@ -285,6 +377,55 @@ fn a_file_recreated_after_a_deletion_travels_again() {
         fs.read(&b.root.join("f000.txt")).unwrap(),
         b"written again",
         "the re-created file did not reach b"
+    );
+}
+
+/// Back with the *same* bytes — a restore from a backup, an undo.
+///
+/// The tombstone remembers the bytes it removed so a peer can honour the
+/// deletion against exactly those bytes. A revival that did not outrank the
+/// tombstone was honoured right back into the trash: the scanner keyed the
+/// version bump on the content, the tombstone's remembered content matched,
+/// and the restored file kept the tombstone's history. Measured live as ten
+/// thousand files re-created on one machine and that machine agreeing to
+/// delete them all again on the other's echo of its own deletion — stopped
+/// only by the guard.
+#[test]
+fn a_file_recreated_with_the_same_bytes_travels_again() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(60);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+
+    remove(&a.root, "f000.txt");
+    reindex(&a);
+    sync(&a, &b, &fs);
+    reindex(&b);
+    assert!(!b.root.join("f000.txt").exists());
+
+    // Back it comes, byte for byte what it was.
+    put(&fs, &a.root, &[("f000.txt", b"body 0")]);
+    reindex(&a);
+    let (sa, sb) = sync(&a, &b, &fs);
+    reindex(&b);
+
+    assert!(
+        a.root.join("f000.txt").exists(),
+        "a deleted the file it had just restored"
+    );
+    assert_eq!(
+        sa.deletions_applied, 0,
+        "a honoured b's echo of its own deletion"
+    );
+    assert_eq!(sb.files_received, 1, "b did not take the restored file");
+    assert_eq!(
+        fs.read(&b.root.join("f000.txt")).unwrap(),
+        b"body 0",
+        "the restored file did not reach b"
     );
 }
 

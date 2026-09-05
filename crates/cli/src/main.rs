@@ -108,8 +108,10 @@ fn open_index(dir: &Path) -> Result<Index> {
 }
 
 fn scan_folder(index: &Index, folder: FolderId, root: &Path) -> Result<ScanStats> {
+    let rules = syncapp_core::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new);
     Scanner::new(index, folder)
-        .scan(walk::walk(root, 0), |e| walk::hash_file(root, e))
+        .rules(rules.clone())
+        .scan(walk::walk_with(root, 0, rules), |e| walk::hash_file(root, e))
         .map_err(|e| anyhow::anyhow!("scanning {}: {e}", root.display()))
 }
 

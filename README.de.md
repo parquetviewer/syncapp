@@ -12,7 +12,7 @@ Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrol
 Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
 Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
-Stand: läuft, täglich im Einsatz. 197 Tests.
+Stand: läuft, täglich im Einsatz. 208 Tests.
 
 ```
 cargo build --release
@@ -55,7 +55,7 @@ Daemon weiß: wie viele Dateien im Index stehen, welche Gegenstellen erreichbar
 sind, was gerade wie schnell übertragen wird, den Fortschritt über den ganzen
 Ordner statt über die laufende Abgleichswelle, und was zuletzt passiert ist.
 
-Vier Dinge dort können etwas auslösen:
+Sechs Dinge dort können etwas auslösen:
 
 - **Synchronisieren** — prüft erst, ob überhaupt jemand da ist, und bittet dann
   um einen Durchlauf. Ist die Übertragung fertig, lässt der Daemon denselben
@@ -70,17 +70,25 @@ Vier Dinge dort können etwas auslösen:
   eine 256-Bit-Summe über sämtliche Pfade und Inhalts-Hashes, und die stimmen
   genau dann überein, wenn in beiden Ordnern dasselbe liegt. Es wird nichts
   übertragen. Ein Dateizähler stimmt zufällig überein; das hier nicht.
-- **Ein Unterordner** — ins Feld eintragen, und beide Schaltflächen arbeiten nur
-  noch darauf. Ein Ordner, in den den ganzen Tag geschrieben wird, meldet nie
-  Übereinstimmung als Ganzes, und die Frage, die jemand tatsächlich hat, betrifft
-  meist genau den Teil, an dem er gerade gearbeitet hat.
+- **Ein Unterordner** — mit der Ordner-Schaltfläche auswählen, und beide
+  Schaltflächen arbeiten nur noch darauf. Ein Ordner, in den den ganzen Tag
+  geschrieben wird, meldet nie Übereinstimmung als Ganzes, und die Frage, die
+  jemand tatsächlich hat, betrifft meist genau den Teil, an dem er gerade
+  gearbeitet hat.
 - **Der Konfliktzähler** — anklicken, und es steht da, welche Dateien im Konflikt
   stehen und wo die unterlegene Kopie liegt.
+- **Zurückgehaltene Löschungen** — ein Stapel, den die Sicherung verweigert hat,
+  erscheint als Banner mit einem Knopf, der genau diesen Stapel durchlässt — auf
+  der Maschine, deren Dateien es sind. Das Panel der anderen Maschine sagt, dass
+  der Stapel zurückgehalten wurde, und warum.
 
-Beide schreibenden Routen sind durch ein Token geschützt, das pro Lauf erzeugt
+Die schreibenden Routen sind durch ein Token geschützt, das pro Lauf erzeugt
 und in die Seite eingebacken wird, die der Daemon selbst ausliefert: die
 Schaltflächen funktionieren ohne Umstände, eine Anfrage von woanders bekommt
-403. Nichts am Panel kann eine Datei löschen oder einen Ordner umkonfigurieren.
+403. Nichts am Panel kann einen Ordner umkonfigurieren, und das Einzige, was
+eine Datei entfernen kann — einen zurückgehaltenen Stapel durchlassen —
+entfernt nur, was die andere Maschine bereits gelöscht hat, nur auf Geheiß
+einer Person an dieser Maschine und nur nach `.syncapp/trash`.
 
 Die Beschriftungen im Panel selbst sind auf Russisch; die Namen oben sagen, was
 die Schaltflächen tun. Alles andere — Code, Kommentare, Dokumentation — ist auf
@@ -135,9 +143,15 @@ zwischen zwei Ordnern mit 1,9 Millionen Dateien, die kein Abgleich beseitigte.
 **Löschungen verbreiten sich, und sie haben eine Sicherung.** Eine gelöschte
 Datei hinterlässt einen Grabstein, damit „diese Gegenstelle hat gelöscht"
 unterscheidbar bleibt von „diese Gegenstelle hat es noch nicht bekommen". Bevor
-ein Stapel angewandt wird, fragt die Sicherung, ob das eher nach einem geleerten
-Ordner aussieht als nach gelöschten Dateien — über 10 000 Dateien oder über die
-Hälfte des Ordners — und verweigert, laut, im Panel. Was angewandt wird, geht
+auch nur eine angewandt wird, sieht sich die Sicherung alles an, was die
+Gegenstelle in diesem Abgleich gelöscht haben will, und fragt, ob das eher nach
+einem geleerten Ordner aussieht als nach gelöschten Dateien — über 10 000
+Dateien oder über die Hälfte des Ordners — und verweigert das Ganze, laut, im
+Panel der Maschine, deren Dateien verschwinden würden. Die andere Maschine erfährt es ebenfalls: ihr Panel sagt,
+wie viele Löschungen zurückgehalten wurden und warum, statt nur, dass die Ordner
+noch verschieden sind. Ein zurückgehaltener Stapel wird mit einem Knopf unter
+diesem Banner freigegeben — nur dieser Stapel, nur diese Gegenstelle, verbraucht
+von der Sitzung, die ihn anwendet — ohne Neustart. Was angewandt wird, geht
 zuerst nach `.syncapp/trash` und bleibt dort dreißig Tage oder zehn Gigabyte,
 je nachdem, was zuerst aufgebraucht ist.
 
@@ -195,7 +209,7 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 | `--once` | Einmal synchronisieren und beenden. Die andere Hälfte. |
 | `--send-only` | Diesen Ordner ausliefern und nie hineinschreiben. Für einen Quellordner, dessen Besitzer sicher sein muss, dass Synchronisieren ihn nicht verändert. |
 | `--addr <id>=<ip:port>` | Wo eine Gegenstelle ist, wenn die Erkennung es nicht sagen kann. |
-| `--force-deletions` | Einen von der Sicherung zurückgehaltenen Stapel anwenden, nur für diesen Lauf. Mit dem Flag neu starten, anwenden lassen, ohne es neu starten. |
+| `--force-deletions` | Alles anwenden, was die Sicherung zurückhält, nur für diesen Lauf und ohne Nachfrage. Der übliche Weg ist der Knopf unter dem Banner im Panel; das Flag ist für eine Maschine ohne Browser. |
 | `--ui-port <n>` | Port des Panels. Ist er belegt, wird ein freier genommen, damit zwei Daemons auf einem Rechner beide ein Panel bekommen. |
 
 `syncapp <befehl> --help` hat den Rest — und sagt nicht nur *was*, sondern
@@ -207,7 +221,7 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 cargo test
 ```
 
-197 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
+208 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
 Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt das
 Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
 Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft das,

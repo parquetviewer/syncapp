@@ -76,6 +76,13 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
     if s.audit.is_some() {
         into.audit = s.audit.clone();
     }
+    // Carried too, and withdrawn by the next session that announced deletions
+    // to the peer: a hold describes what the peer did with *that* batch, and a
+    // later batch it took without holding says the note is stale. A session
+    // that sent no deletions says nothing either way and leaves it alone.
+    if s.peer_held.is_some() || s.deletions_sent > 0 {
+        into.peer_held = s.peer_held.clone();
+    }
     into.recon_done = s.recon_done;
     into.quarantined += s.quarantined;
     into.refused_incoming += s.refused_incoming;
@@ -90,6 +97,17 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
     // a stale count from an interrupted one) would say something false.
 }
 
+/// A batch of deletions a session refused, kept for the human it was refused
+/// on behalf of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBatch {
+    pub peer: PeerId,
+    /// The guard's own words.
+    pub reason: String,
+    /// How many deletions were refused — the number an approval is of.
+    pub deletions: u64,
+}
+
 /// One folder's sessions across a mesh.
 pub struct Hub<'a, F: FileSystem> {
     fs: &'a F,
@@ -97,6 +115,9 @@ pub struct Hub<'a, F: FileSystem> {
     folder: FolderId,
     root: PathBuf,
     guard: DeletionGuard,
+    /// A looser guard for one peer, given by a human who looked at a held
+    /// batch and said it is meant. See [`Hub::allow_deletions`].
+    approved: HashMap<PeerId, DeletionGuard>,
     /// Every session this hub opens serves without receiving. See
     /// [`Session::send_only`].
     send_only: bool,
@@ -105,9 +126,15 @@ pub struct Hub<'a, F: FileSystem> {
     /// shows, because the *current* session with a converged peer is a fresh
     /// no-op whose counters are all zero.
     per_peer: HashMap<PeerId, SessionStats>,
-    /// Why a session held a batch of deletions, kept after the session is gone
-    /// so a human can be told.
-    held: Vec<(PeerId, String)>,
+    /// Batches sessions held, kept after the session is gone so a human can be
+    /// told — and asked.
+    held: Vec<HeldBatch>,
+    /// The hold each peer's live session has already been reported with, so
+    /// retiring that session does not report it again. A person who approved
+    /// a batch and then saw the same banner return — raised by the retirement
+    /// of the very session they approved past — would reasonably conclude
+    /// the button had not worked.
+    reported: HashMap<PeerId, String>,
     stats: HubStats,
 }
 
@@ -119,10 +146,12 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             folder,
             root: root.into(),
             guard: DeletionGuard::default(),
+            approved: HashMap::new(),
             send_only: false,
             sessions: HashMap::new(),
             per_peer: HashMap::new(),
             held: Vec::new(),
+            reported: HashMap::new(),
             stats: HubStats::default(),
         }
     }
@@ -138,10 +167,53 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         self
     }
 
-    fn fresh_session(&self) -> Session<'a, F> {
-        let s = Session::new(self.fs, self.index, self.folder, self.root.clone())
-            .deletion_guard(self.guard);
+    fn fresh_session_for(&self, peer: &PeerId) -> Session<'a, F> {
+        let guard = self.approved.get(peer).copied().unwrap_or(self.guard);
+        let s =
+            Session::new(self.fs, self.index, self.folder, self.root.clone()).deletion_guard(guard);
         if self.send_only { s.send_only() } else { s }
+    }
+
+    /// Lets the next session with `peer` apply up to `deletions` of its
+    /// deletions without the guard holding them: a human has looked at the
+    /// batch it refused and said this one is meant.
+    ///
+    /// Bounded by that number rather than switched off, because the approval
+    /// is of *this* deletion and not of whatever the peer asks for next — the
+    /// brake it lifts is the one against a folder being emptied by accident,
+    /// and "I meant to delete these ten thousand" says nothing about the next
+    /// hundred thousand. Spent by the session that deletes under it; a batch
+    /// that has grown since is held again, with the new figure, for the same
+    /// answer. The last approval given is the one that counts.
+    pub fn allow_deletions(&mut self, peer: PeerId, deletions: u64) {
+        self.approved
+            .insert(peer, DeletionGuard::new(deletions.saturating_add(1), 1.1));
+    }
+
+    /// How many deletions the next session with `peer` may apply unasked,
+    /// when a held batch has been approved and no session has spent it yet.
+    pub fn allowed_deletions(&self, peer: &PeerId) -> Option<u64> {
+        self.approved.get(peer).map(|g| g.max_files - 1)
+    }
+
+    /// Spends the approval the session with `peer` ran under, once that
+    /// session has deleted something with it.
+    ///
+    /// Only that session, and only if it deleted: the session that *held* a
+    /// batch also applied every batch before the one it refused, and spending
+    /// the approval on it — at the moment the approved session replaces it —
+    /// would leave nothing for the session the approval was given to.
+    fn spend_approval(&mut self, peer: &PeerId) {
+        let Some(given) = self.approved.get(peer) else {
+            return;
+        };
+        let used_it = self
+            .sessions
+            .get(peer)
+            .is_some_and(|s| s.guard() == *given && s.stats().deletions_applied > 0);
+        if used_it {
+            self.approved.remove(peer);
+        }
     }
 
     /// Starts a session with a peer, replacing whatever session existed.
@@ -166,7 +238,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         prefix: &str,
     ) -> Result<()> {
         self.retire(&peer);
-        let mut session = self.fresh_session();
+        let mut session = self.fresh_session_for(&peer);
         let frames = session.start_in(prefix)?;
         self.sessions.insert(peer, session);
         self.stats.sessions_started += 1;
@@ -191,7 +263,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         prefix: &str,
     ) -> Result<()> {
         self.retire(&peer);
-        let mut session = self.fresh_session();
+        let mut session = self.fresh_session_for(&peer);
         let frames = session.start_audit_in(prefix)?;
         self.sessions.insert(peer, session);
         self.stats.sessions_started += 1;
@@ -248,14 +320,27 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             //
             // Two conversations at once are still prevented where they start,
             // by the daemon's dialer election, rather than patched here.
-            let opens_conversation = matches!(frame, Frame::Hello { .. } | Frame::Recon(_));
+            //
+            // A check that is *asked* opens a conversation too — a short one,
+            // but with the same goodbye at the end. Left off this list, it
+            // landed on the finished session of the sync it was following,
+            // which had already said Done and would not say it twice: the
+            // answer went back without a goodbye and the asking side waited
+            // for one. Measured live as every button press ending in "сессия
+            // зависла" two minutes later, folders in agreement throughout.
+            // The *answer* is not on the list: it belongs to the conversation
+            // that asked.
+            let opens_conversation = matches!(
+                frame,
+                Frame::Hello { .. } | Frame::Recon(_) | Frame::Audit { answer: false, .. }
+            );
             if opens_conversation && self.sessions.get(&from).is_some_and(|s| s.is_done()) {
                 self.retire(&from);
             }
 
             // A frame from a peer with no session is a peer dialling in.
             if !self.sessions.contains_key(&from) {
-                let session = self.fresh_session();
+                let session = self.fresh_session_for(&from);
                 self.sessions.insert(from, session);
                 self.stats.sessions_started += 1;
             }
@@ -270,6 +355,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
                         // peer that finishes later, and its stats are read
                         // until something replaces it.
                         self.stats.sessions_finished += 1;
+                        self.spend_approval(&from);
                     }
                 }
                 Err(e) => {
@@ -352,26 +438,57 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     /// Deletion batches refused by the guard, with the reasons. Draining is
     /// deliberate: the daemon reports each hold once, loudly, rather than
     /// re-reporting forever.
-    pub fn drain_held(&mut self) -> Vec<(PeerId, String)> {
-        for (peer, session) in &self.sessions {
-            if let Some(reason) = session.held_reason() {
-                let entry = (*peer, reason.to_string());
-                if !self.held.contains(&entry) {
-                    self.held.push(entry);
-                }
-            }
+    pub fn drain_held(&mut self) -> Vec<HeldBatch> {
+        let live: Vec<HeldBatch> = self
+            .sessions
+            .iter()
+            .filter_map(|(peer, s)| {
+                s.held_reason().map(|reason| HeldBatch {
+                    peer: *peer,
+                    reason: reason.to_string(),
+                    deletions: s.stats().deletions_held,
+                })
+            })
+            // Reported once per state of the hold: again if the count has
+            // grown since — the reason names the count — and not otherwise.
+            .filter(|b| self.reported.get(&b.peer) != Some(&b.reason))
+            .collect();
+        for batch in live {
+            self.reported.insert(batch.peer, batch.reason.clone());
+            self.note_hold(batch);
         }
         std::mem::take(&mut self.held)
     }
 
+    /// One entry per situation, not per session that ran into it.
+    fn note_hold(&mut self, batch: HeldBatch) {
+        if !self
+            .held
+            .iter()
+            .any(|h| h.peer == batch.peer && h.reason == batch.reason)
+        {
+            self.held.push(batch);
+        }
+    }
+
     /// Folds a session's stats into the totals and forgets it.
     fn retire(&mut self, peer: &PeerId) {
+        self.spend_approval(peer);
+        let already = self.reported.remove(peer);
         if let Some(old) = self.sessions.remove(peer) {
             let stats = old.stats();
             accumulate(&mut self.stats.totals, &stats);
             accumulate(self.per_peer.entry(*peer).or_default(), &stats);
-            if let Some(reason) = old.held_reason() {
-                self.held.push((*peer, reason.to_string()));
+            // A hold that `drain_held` has not handed out yet — the session
+            // held and was replaced within one tick — must still be told.
+            if let Some(reason) = old.held_reason()
+                && already.as_deref() != Some(reason)
+            {
+                self.note_hold(HeldBatch {
+                    peer: *peer,
+                    reason: reason.to_string(),
+                    deletions: stats.deletions_held,
+                });
             }
         }
     }

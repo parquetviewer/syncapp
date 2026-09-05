@@ -1,21 +1,25 @@
 //! The local web panel: what the daemon knows, visible without a console.
 //!
-//! The daemon owns a [`Status`] snapshot
-//! behind a mutex; a plain `TcpListener` on its own thread serves exactly two GETs —
-//! `/` (one embedded HTML page) and `/status.json` (what the page polls).
+//! The daemon owns a [`Status`] snapshot behind a mutex; a plain `TcpListener`
+//! on its own thread serves it. Three open GETs — `/` (one embedded HTML
+//! page), `/status.json` (what the page polls) and `/dirs` (the folder
+//! picker) — and a few token-guarded POSTs that leave a note for the daemon
+//! loop: a sync, a check, a peer's address, and approval of a held deletion.
 //!
 //! # Why this is not a web framework
 //!
-//! Two read-only routes on localhost. A hand-parsed request line is ~30 lines
+//! A handful of routes on localhost. A hand-parsed request line is ~30 lines
 //! and has no dependencies to keep current; a framework would be the largest
-//! crate in the binary for the privilege of routing two paths.
+//! crate in the binary for the privilege of routing them.
 //!
-//! # Read-only, deliberately
+//! # Notes, not commands
 //!
-//! Nothing here mutates the daemon. The moment a route can approve a held
-//! deletion or pause a peer it becomes a way to mutate someone's folder over
-//! HTTP, and that waits for a token and its own milestone (plan §4). Binding
-//! is `127.0.0.1` only: the panel is for the human at this machine.
+//! Nothing here reaches into the daemon. A POST sets a field on the snapshot
+//! and the loop acts on it on its own tick, in the order it always did. The
+//! token — generated per run and baked into the page — is what stops another
+//! page in the same browser from leaving one. Binding is `127.0.0.1` only: the
+//! panel is for the human at this machine, and for approving a deletion that
+//! is exactly the right person, the one whose files would go.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -62,6 +66,14 @@ pub struct PeerView {
     /// The last answer to "are these two folders actually the same", if one has
     /// been asked for since this daemon started.
     pub audit: Option<AuditView>,
+    /// The peer's guard refused this side's deletions: how many, and why in
+    /// its own words. The reason the folders still differ after a sync — on
+    /// the machine whose panel is being watched, which is not the one that
+    /// held.
+    pub held_by_peer: Option<PeerHoldView>,
+    /// A batch this peer's deletions were held in was approved here, and no
+    /// session has applied it yet: the next one may delete up to this many.
+    pub deletions_allowed: Option<u64>,
     /// Bytes per second across the link right now, in both directions, or
     /// `None` when nothing is moving.
     ///
@@ -98,12 +110,23 @@ pub struct ConflictView {
     pub set_aside: Option<String>,
 }
 
-/// A deletion batch the guard refused. Stays on the panel until restart —
-/// this is the one thing a human must not miss.
+/// What the other machine said when it refused our deletions.
+#[derive(Debug, Clone)]
+pub struct PeerHoldView {
+    pub deletions: u64,
+    pub reason: String,
+}
+
+/// A deletion batch the guard refused. Stays on the panel until approved or
+/// restarted — this is the one thing a human must not miss.
 #[derive(Debug, Clone)]
 pub struct HeldAlert {
     pub peer: String,
+    /// The peer's id, which an approval has to name.
+    pub peer_id: String,
     pub reason: String,
+    /// How many were refused — what an approval is of.
+    pub deletions: u64,
     pub at: u64,
 }
 
@@ -185,6 +208,11 @@ pub struct Status {
     ///
     /// Cleared by the loop once applied, like `sync_requested`.
     pub set_addr: Option<(String, String)>,
+    /// A held batch a human approved from the page: the id of the peer whose
+    /// deletions they are. The loop looks the batch up in `held`, lifts the
+    /// guard by that many for that peer, clears the banner and asks for the
+    /// session that will apply it.
+    pub approve_deletions: Option<String>,
 }
 
 /// Built outside the peer map: nesting it inline pushed `json!` past its
@@ -260,12 +288,17 @@ impl Status {
                 })).collect::<Vec<_>>(),
                 "rate": p.rate,
                 "audit": p.audit.as_ref().map(audit_json),
+                "held_by_peer": p.held_by_peer.as_ref().map(|h| json!({
+                    "deletions": h.deletions, "reason": h.reason,
+                })),
+                "deletions_allowed": p.deletions_allowed,
             })).collect::<Vec<_>>(),
             "warnings": self.warnings,
             "watch_ms": self.watch_ms,
             "net_ms": self.net_ms,
             "held": self.held.iter().map(|h| json!({
-                "peer": h.peer, "reason": h.reason, "at": h.at,
+                "peer": h.peer, "peer_id": h.peer_id, "reason": h.reason,
+                "deletions": h.deletions, "at": h.at,
             })).collect::<Vec<_>>(),
             // Newest first: the page shows a tail, not a log file.
             "events": self.events.iter().rev().map(|e| json!({
@@ -436,6 +469,33 @@ fn handle(
         st.set_addr = Some((peer, addr.clone()));
         st.event(format!("адрес пира задан вручную: {addr}"));
         let body = json!({ "ok": true, "addr": addr }).to_string();
+        return respond(stream, 200, "application/json", body.as_bytes());
+    }
+
+    // Letting a held batch of deletions through. The one route that changes
+    // what happens to this machine's files, which is why it lives on *this*
+    // panel and not the other machine's: the guard held on behalf of whoever
+    // sits here, and it is their call. Bounded to the batch that was held —
+    // the loop lifts the guard by that many, for that peer, for one session —
+    // and the batch is looked up here rather than taken from the request, so
+    // the page can only approve what the daemon itself reported.
+    if method == "POST" && path.starts_with("/approve-deletions") {
+        if field(path, "token") != token {
+            return respond(stream, 403, "text/plain", b"bad token");
+        }
+        let peer = field(path, "peer");
+        let mut st = status.lock().unwrap();
+        let Some(batch) = st.held.iter().find(|h| h.peer_id == peer) else {
+            let body = json!({
+                "ok": false,
+                "reason": "нечего разрешать — удержанных удалений от этого устройства нет",
+            })
+            .to_string();
+            return respond(stream, 200, "application/json", body.as_bytes());
+        };
+        let deletions = batch.deletions;
+        st.approve_deletions = Some(peer);
+        let body = json!({ "ok": true, "deletions": deletions }).to_string();
         return respond(stream, 200, "application/json", body.as_bytes());
     }
 

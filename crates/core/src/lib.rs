@@ -21,6 +21,7 @@ pub mod applier;
 pub mod fs;
 pub mod hub;
 pub mod identity;
+pub mod ignore_rules;
 pub mod index;
 pub mod net;
 pub mod pairing;

@@ -36,6 +36,12 @@
   }
   .held p { font-size: 13px; color: var(--fg); }
   .held small { color: var(--dim); }
+  .held .approve { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  .held .approve button { background: var(--bad); color: #fff; padding: 6px 14px; font-size: 13px; }
+  .held .approve .msg { font-size: 12px; color: var(--dim); }
+  .peer .note { margin-top: 6px; font-size: 12px; }
+  .peer .note.warn { color: var(--warn); }
+  .peer .note.ok { color: var(--ok); }
   h2 { font-size: 13px; color: var(--dim); font-weight: 600; text-transform: uppercase;
        letter-spacing: .06em; margin: 22px 0 10px; }
   .peer {
@@ -238,10 +244,16 @@ function render(s) {
     <div class="held">
       <h3>Удаления удержаны</h3>
       <p>${esc(h.reason)}</p>
-      <small>от ${esc(h.peer)} в ${hhmm(h.at)} — ничего не удалено. Если это не авария,
-      а твоё намеренное удаление: перезапусти демон с <code>--force-deletions</code>,
-      дай ему примениться и запусти снова без флага. Удалённое ляжет в
-      <code>.syncapp/trash</code> и хранится 30 дней.</small>
+      <small>от ${esc(h.peer)} в ${hhmm(h.at)} — <b>ничего не удалено</b>. Вторая машина
+      сообщает, что <b>${num(h.deletions)}</b> файлов у неё удалены, и тормоз счёл это похожим
+      на аварию: отвалившийся диск, не та папка, ошибка. Если так — ничего не нажимай и
+      проверь папку на той машине. Если это твоё намеренное удаление — нажми кнопку:
+      файлы здесь уйдут в <code>.syncapp/trash</code> и хранятся там 30 дней. Разрешение
+      действует на эту пачку и только на неё.</small>
+      <div class="approve">
+        <button class="approve-go" data-peer="${esc(h.peer_id)}">Да, удалить эти ${num(h.deletions)} файлов</button>
+        <span class="msg">${esc(approveMsg[h.peer_id] || '')}</span>
+      </div>
     </div>`).join('');
 
   // Кто печатал в поле адреса и где стоял курсор — иначе следующая же
@@ -295,6 +307,12 @@ function render(s) {
         <div class="addr">${p.address ? esc(p.address) : 'не найден в сети'}</div>
       </div>
       <div class="stats" style="margin-top:6px"><span style="color:var(--fg)">${esc(p.activity || '')}</span></div>
+      ${p.held_by_peer ? `<div class="note warn">вторая машина придержала <b>${num(p.held_by_peer.deletions)}</b>
+          наших удалений — считает их возможной аварией (${esc(p.held_by_peer.reason)}). У неё ничего
+          не удалено, поэтому папки различаются. Если удаление намеренное — разреши его на <b>её</b>
+          панели: кнопка под красным баннером.</div>` : ''}
+      ${p.deletions_allowed ? `<div class="note ok">разрешено до <b>${num(p.deletions_allowed)}</b> удалений
+          от этого устройства — применится при следующей синхронизации</div>` : ''}
       ${showBar ? `<div class="bar"><div style="width:${pctBytes || pct}%"></div></div>` : ''}
       <div class="stats" style="margin-top:${showBar ? 0 : 8}px">
         ${showBar ? `<span style="color:var(--fg)">${bytes(myBytes)} из ${bytes(theirBytes)}${behindBytes ? ` (<b>${pctBytes}%</b>)` : ''}</span>` : ''}
@@ -379,7 +397,13 @@ function syncButton(s) {
       msg.textContent = 'готово — папки совпадают (проверено)';
       msg.className = 'hint ok';
     } else if (a) {
-      msg.textContent = 'синхронизация прошла, но папки уже различаются — в них продолжается запись';
+      // Различаются не «потому что живая папка», если вторая машина сама
+      // сказала почему: она придержала наши удаления. Угадывать здесь
+      // незачем — причина пришла по проводу.
+      const held = (s.peers || []).map(p => p.held_by_peer).find(Boolean);
+      msg.textContent = held
+        ? `синхронизация прошла, но вторая машина придержала ${num(held.deletions)} удалений — разреши их на её панели`
+        : 'синхронизация прошла, но папки уже различаются — в них продолжается запись';
       msg.className = 'hint';
     } else {
       // Проверка не состоялась (пир ушёл сразу после передачи) — сказать
@@ -425,6 +449,28 @@ function syncButton(s) {
     delete msg.dataset.why;
   }
 }
+
+// Ответ демона на «разрешить удаления», по пирам. Живёт здесь по той же
+// причине, что и адреса ниже: баннер перерисовывается раз в секунду.
+const approveMsg = {};
+
+// Разрешить придержанные удаления — с этой машины, потому что удалять
+// собираются здесь. Демон снимает баннер сам, как только заберёт просьбу.
+$('held').addEventListener('click', async e => {
+  const btn = e.target.closest('.approve-go');
+  if (!btn) return;
+  const peer = btn.dataset.peer;
+  btn.disabled = true;
+  approveMsg[peer] = 'разрешаю…';
+  try {
+    const r = await fetch('/approve-deletions?token=' + encodeURIComponent(TOKEN)
+      + '&peer=' + encodeURIComponent(peer), { method: 'POST' });
+    const j = await r.json();
+    approveMsg[peer] = j.ok ? 'разрешено — применяю' : (j.reason || 'не вышло');
+  } catch {
+    approveMsg[peer] = 'демон не отвечает';
+  }
+});
 
 // Набранное в полях адреса и ответ демона на него, по пирам.
 //
@@ -687,9 +733,11 @@ function checkPanel(s) {
     : `<span class="diff">${what} различа${a.scope ? 'ется' : 'ются'}</span> —
        здесь <b>${num(a.ours_files)}</b> файлов (${bytes(a.ours_bytes)}),
        у второй машины <b>${num(a.theirs_files)}</b> (${bytes(a.theirs_bytes)})
-       <small>проверено в ${hhmm(a.at)}${a.ours_files === a.theirs_files
-         ? ' — счёт одинаковый, а содержимое нет: нажми «Синхронизировать»'
-         : ' — нажми «Синхронизировать»'}</small>`;
+       <small>проверено в ${hhmm(a.at)}${p.held_by_peer
+         ? ` — вторая машина придержала ${num(p.held_by_peer.deletions)} наших удалений; разреши их на её панели`
+         : a.ours_files === a.theirs_files
+           ? ' — счёт одинаковый, а содержимое нет: нажми «Синхронизировать»'
+           : ' — нажми «Синхронизировать»'}</small>`;
   if (html !== shownAudit) {
     shownAudit = html;
     out.innerHTML = html;
