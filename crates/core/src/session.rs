@@ -178,6 +178,89 @@ pub struct PeerHold {
     pub reason: String,
 }
 
+/// Where two folders differ, one level at a time: the children of a prefix
+/// whose summaries disagree.
+///
+/// Kept beside the audit for the same reason: the thing that asks is a page,
+/// and the thing that answers is a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locate {
+    /// Which prefix was compared. Empty is the whole folder.
+    pub scope: String,
+    /// Children whose summaries differ, by name. Empty name: the files lying
+    /// directly in the prefix.
+    pub differing: Vec<LocateEntry>,
+    /// Children that agreed.
+    pub same: u64,
+}
+
+/// One child that differs. A side that has no entry at all for the child —
+/// not even a tombstone — has `None` for its count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocateEntry {
+    pub name: String,
+    pub ours_files: Option<u64>,
+    pub theirs_files: Option<u64>,
+}
+
+/// How many differing children a [`Locate`] lists. Enough to act on, bounded
+/// so a folder of ten thousand differing subfolders cannot grow a frame
+/// without limit.
+pub const LOCATE_SAMPLE: usize = 200;
+
+impl Locate {
+    /// Compares two lists of children, both sorted by name.
+    pub fn compare(scope: &str, ours: &[recon::ChildClaim], theirs: &[recon::ChildClaim]) -> Self {
+        let mut differing = Vec::new();
+        let mut same = 0u64;
+        let (mut i, mut j) = (0usize, 0usize);
+        loop {
+            let (o, t) = (ours.get(i), theirs.get(j));
+            let entry = match (o, t) {
+                (None, None) => break,
+                (Some(o), Some(t)) if o.name == t.name => {
+                    i += 1;
+                    j += 1;
+                    if o.fingerprint == t.fingerprint && o.files == t.files {
+                        same += 1;
+                        continue;
+                    }
+                    LocateEntry {
+                        name: o.name.clone(),
+                        ours_files: Some(o.files),
+                        theirs_files: Some(t.files),
+                    }
+                }
+                (Some(o), t) if t.is_none_or(|t| o.name < t.name) => {
+                    i += 1;
+                    LocateEntry {
+                        name: o.name.clone(),
+                        ours_files: Some(o.files),
+                        theirs_files: None,
+                    }
+                }
+                (_, Some(t)) => {
+                    j += 1;
+                    LocateEntry {
+                        name: t.name.clone(),
+                        ours_files: None,
+                        theirs_files: Some(t.files),
+                    }
+                }
+                (Some(_), None) => unreachable!("covered by the arm above"),
+            };
+            if differing.len() < LOCATE_SAMPLE {
+                differing.push(entry);
+            }
+        }
+        Locate {
+            scope: scope.to_string(),
+            differing,
+            same,
+        }
+    }
+}
+
 /// How many conflicting paths a session remembers. The counter keeps counting
 /// past this; the list is a sample large enough to act on and bounded so a
 /// pathological session cannot grow the panel without limit.
@@ -213,6 +296,9 @@ pub struct SessionStats {
     /// The answer to "are these two folders the same", when one was asked for.
     /// Carried rather than summed: it describes one exchange, not a total.
     pub audit: Option<Audit>,
+    /// Where the two folders differ, one level of the tree at a time, when
+    /// that was asked. Carried like the audit: it describes one exchange.
+    pub locate: Option<Locate>,
     /// Reconciliation has compared the whole folder, so `remaining` counts down
     /// rather than up. Carried, not summed.
     pub recon_done: bool,
@@ -480,6 +566,23 @@ impl<'a, F: FileSystem> Session<'a, F> {
         })
     }
 
+    /// Opens the check that says where: one summary per child of `prefix`
+    /// goes out, the peer answers with its own, and both sides keep the
+    /// children whose summaries disagree. See [`Frame::Locate`].
+    pub fn start_locate_in(&mut self, prefix: &str) -> Result<Vec<Frame>> {
+        let frame = self.locate_frame(prefix, false)?;
+        Ok(self.out(vec![frame]))
+    }
+
+    fn locate_frame(&self, prefix: &str, answer: bool) -> Result<Frame> {
+        let range = recon::Range::under(prefix);
+        Ok(Frame::Locate {
+            prefix: prefix.to_string(),
+            children: recon::children_in(self.index, self.folder, &range)?,
+            answer,
+        })
+    }
+
     /// This folder's size, as the peer's progress display needs it.
     fn folder_frame(&self) -> Frame {
         Frame::Folder {
@@ -596,6 +699,27 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     self.say_done()
                 } else {
                     let mut out = vec![self.audit_frame(&prefix, true)?];
+                    out.extend(self.say_done());
+                    out
+                }
+            }
+
+            Frame::Locate {
+                prefix,
+                children,
+                answer,
+            } => {
+                let range = recon::Range::under(&prefix);
+                let mine = recon::children_in(self.index, self.folder, &range)?;
+                self.stats.locate = Some(Locate::compare(&prefix, &mine, &children));
+                if answer {
+                    self.say_done()
+                } else {
+                    let mut out = vec![Frame::Locate {
+                        prefix,
+                        children: mine,
+                        answer: true,
+                    }];
                     out.extend(self.say_done());
                     out
                 }

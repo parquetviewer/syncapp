@@ -470,6 +470,18 @@ fn an_audit_after_a_finished_sync_still_finishes() {
         .audit
         .expect("the answering side kept no verdict");
     assert!(answered.agree);
+
+    // The check that says where opens a conversation the same way, and lands
+    // on the finished session the check just left behind.
+    hb.locate_with_in(&b.net, a.device, "").unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    assert!(hb.idle() && ha.idle(), "the locate never heard its goodbye");
+    let located = hb
+        .session_stats(&a.device)
+        .and_then(|s| s.locate)
+        .expect("the asking side got no answer");
+    assert!(located.differing.is_empty());
+    assert_eq!(located.same, 1, "one child: the files in the root");
 }
 
 /// A batch the guard refused can be let through from the holding side

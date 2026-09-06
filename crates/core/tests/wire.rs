@@ -38,6 +38,22 @@ fn every_frame_survives_a_round_trip() {
         bytes: 98_573_221_888,
     });
     roundtrip(Frame::Done);
+    roundtrip(Frame::Locate {
+        prefix: "egor".into(),
+        children: vec![
+            syncapp_core::recon::ChildClaim {
+                name: String::new(),
+                files: 3,
+                fingerprint: Fingerprint::of("egor/readme.md", &hash(4)),
+            },
+            syncapp_core::recon::ChildClaim {
+                name: "source".into(),
+                files: 1_240,
+                fingerprint: Fingerprint::of("egor/source/main.py", &hash(5)),
+            },
+        ],
+        answer: true,
+    });
     roundtrip(Frame::Held {
         deletions: 10_080,
         reason: "10080 deletions in one batch, at or above the limit of 10000".into(),

@@ -12,7 +12,7 @@ Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrol
 Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
 Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
-Stand: läuft, täglich im Einsatz. 209 Tests.
+Stand: läuft, täglich im Einsatz. 210 Tests.
 
 ```
 cargo build --release
@@ -69,7 +69,10 @@ Sechs Dinge dort können etwas auslösen:
 - **Prüfen** — vergleicht beide Ordner wirklich: jede Seite bildet
   eine 256-Bit-Summe über sämtliche Pfade und Inhalts-Hashes, und die stimmen
   genau dann überein, wenn in beiden Ordnern dasselbe liegt. Es wird nichts
-  übertragen. Ein Dateizähler stimmt zufällig überein; das hier nicht.
+  übertragen. Ein Dateizähler stimmt zufällig überein; das hier nicht. Weichen
+  sie ab, geht „finde wo" mit derselben Summe durch den Baum — ein Austausch pro
+  Ebene, alle Unterordner der Ebene auf einmal — und nennt die Unterordner, in
+  denen der Unterschied liegt.
 - **Ein Unterordner** — mit der Ordner-Schaltfläche auswählen, und beide
   Schaltflächen arbeiten nur noch darauf. Ein Ordner, in den den ganzen Tag
   geschrieben wird, meldet nie Übereinstimmung als Ganzes, und die Frage, die
@@ -223,7 +226,7 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 cargo test
 ```
 
-209 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
+210 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
 Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt das
 Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
 Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft das,

@@ -453,6 +453,9 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // matters because a folder something is writing to makes an audit true at a
     // moment rather than in general.
     let mut audited_at: HashMap<PeerId, u64> = HashMap::new();
+    // The same for the search that says where, which the page drives one
+    // level at a time and matches to its request by scope and time.
+    let mut located_at: HashMap<PeerId, u64> = HashMap::new();
     // Which subfolder the outstanding sync request named; empty is everything.
     let mut sync_scope = String::new();
     // A button sync is followed by the audit the check button runs, and the
@@ -502,6 +505,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // asked showed a check the peer ran under the time of one this side ran
     // earlier: "проверено в 03:46" about an answer computed at 03:48.
     let mut last_audit: HashMap<PeerId, Option<syncapp_core::session::Audit>> = HashMap::new();
+    let mut last_locate: HashMap<PeerId, Option<syncapp_core::session::Locate>> = HashMap::new();
     let mut rescans = 0u32;
     // `--once` bookkeeping. `once_talked` guards against the empty-run trap:
     // a fresh process is idle and owes nobody for the first moment of its life,
@@ -945,6 +949,29 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 }
                 st = status.lock().unwrap();
             }
+            // The search that says where: one level, one exchange, and the
+            // page asks about the next level itself. Not logged as an event —
+            // a search is several of these in a row, and the page shows its
+            // own progress.
+            if st.locate_requested {
+                st.locate_requested = false;
+                let scope = std::mem::take(&mut st.requested_scope);
+                drop(st);
+                for id in paired.iter().filter(|p| addresses.contains_key(p)) {
+                    if hub.is_active(id) {
+                        continue;
+                    }
+                    match hub.locate_with_in(&node, *id, &scope) {
+                        Ok(()) => {
+                            located_at.insert(*id, crate::panel::now_unix());
+                        }
+                        Err(e) => {
+                            println!("  locate        {} failed to start: {e}", id.short())
+                        }
+                    }
+                }
+                st = status.lock().unwrap();
+            }
             if st.sync_requested {
                 st.sync_requested = false;
                 // Handed over in the same breath it is taken, so the page never
@@ -1114,6 +1141,12 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 if last_audit.insert(*id, audit.clone()) != Some(audit.clone()) && audit.is_some() {
                     audited_at.insert(*id, crate::panel::now_unix());
                 }
+                let locate = totals.locate.clone();
+                if last_locate.insert(*id, locate.clone()) != Some(locate.clone())
+                    && locate.is_some()
+                {
+                    located_at.insert(*id, crate::panel::now_unix());
+                }
                 let held = totals.peer_held.map(|h| h.deletions);
                 if told_held.insert(*id, held) != Some(held)
                     && let Some(n) = held
@@ -1212,6 +1245,16 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                         files_sent: stats.files_sent,
                         deletions_applied: stats.deletions_applied,
                         conflicts: stats.conflicts,
+                        locate: stats.locate.as_ref().map(|l| crate::panel::LocateView {
+                            scope: l.scope.clone(),
+                            at: located_at.get(id).copied().unwrap_or(0),
+                            same: l.same,
+                            differing: l
+                                .differing
+                                .iter()
+                                .map(|d| (d.name.clone(), d.ours_files, d.theirs_files))
+                                .collect(),
+                        }),
                         audit: stats.audit.as_ref().map(|a| crate::panel::AuditView {
                             scope: a.scope.clone(),
                             agree: a.agree,

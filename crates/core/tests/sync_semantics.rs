@@ -1326,6 +1326,112 @@ fn an_audit_counts_files_the_way_the_greeting_does() {
     assert_eq!(sb.peer_files, 59);
 }
 
+/// The check that says where: one exchange per level, and the level's answer
+/// is which children differ — by name, with both sides' live counts, and
+/// "nothing at all" for a side that has no entry for the child.
+///
+/// Measured live three evenings running: "папки различаются" with the same
+/// count on both sides, the cause a live database in one subfolder, and the
+/// subfolder found by hand — one scoped check after another, in a folder
+/// whose root has 510 of them.
+#[test]
+fn a_locate_names_the_children_that_differ() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(20);
+    put(&fs, &a.root, &refs(&files));
+    put(
+        &fs,
+        &a.root,
+        &[
+            ("deep/one/x.txt", b"x"),
+            ("deep/two/y.txt", b"y"),
+            ("flat/z.txt", b"z"),
+        ],
+    );
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+
+    // Everything agrees: no child differs at any level.
+    let (sa, _) = locate(&a, &b, &fs, "");
+    let l = sa.locate.expect("no answer");
+    assert!(l.differing.is_empty(), "{:?}", l.differing);
+    assert_eq!(l.same, 3, "the root's children: its own files, deep, flat");
+
+    // a gains a file two levels down and one in the root; b hears nothing.
+    put(
+        &fs,
+        &a.root,
+        &[("deep/one/new.txt", b"new"), ("top.txt", b"top")],
+    );
+    reindex(&a);
+
+    let (sa, sb) = locate(&a, &b, &fs, "");
+    let l = sa.locate.expect("no answer");
+    let names: Vec<&str> = l.differing.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["", "deep"], "{:?}", l.differing);
+    assert_eq!(
+        l.differing[0].ours_files,
+        Some(21),
+        "root files: the corpus and top.txt"
+    );
+    assert_eq!(l.differing[0].theirs_files, Some(20));
+    assert_eq!(l.differing[1].ours_files, Some(3));
+    assert_eq!(l.differing[1].theirs_files, Some(2));
+    assert_eq!(l.same, 1, "flat still agrees");
+    // The answering side kept the same comparison, seen from its side.
+    let lb = sb.locate.expect("the answering side kept no comparison");
+    assert_eq!(lb.differing[1].ours_files, Some(2));
+    assert_eq!(lb.differing[1].theirs_files, Some(3));
+
+    // The next level, asked about only the child that differed.
+    let (sa, _) = locate(&a, &b, &fs, "deep");
+    let l = sa.locate.expect("no answer");
+    let names: Vec<&str> = l.differing.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["one"]);
+    assert_eq!(l.same, 1, "deep/two agrees");
+
+    // A child the other side has never heard of at all reads as nothing there.
+    put(&fs, &a.root, &[("fresh/f.txt", b"f")]);
+    reindex(&a);
+    let (sa, _) = locate(&a, &b, &fs, "");
+    let l = sa.locate.expect("no answer");
+    let fresh = l
+        .differing
+        .iter()
+        .find(|d| d.name == "fresh")
+        .expect("fresh not listed");
+    assert_eq!(fresh.ours_files, Some(1));
+    assert_eq!(fresh.theirs_files, None);
+}
+
+/// Drives one locate between two peers, the way the hub does.
+fn locate(a: &Peer, b: &Peer, fs: &RealFs, prefix: &str) -> (SessionStats, SessionStats) {
+    let mut sa = Session::new(fs, &a.index, FOLDER, &a.root);
+    let mut sb = Session::new(fs, &b.index, FOLDER, &b.root);
+    let mut to_b = sa.start_locate_in(prefix).expect("start_locate_in");
+    let mut to_a: Vec<syncapp_core::wire::Frame> = Vec::new();
+    for _ in 0..8 {
+        let mut next_a = Vec::new();
+        for frame in to_b.drain(..) {
+            next_a.extend(sb.handle(frame).expect("b"));
+        }
+        let mut next_b = Vec::new();
+        for frame in to_a.drain(..) {
+            next_b.extend(sa.handle(frame).expect("a"));
+        }
+        to_a = next_a;
+        to_b = next_b;
+        if to_a.is_empty() && to_b.is_empty() {
+            break;
+        }
+    }
+    assert!(sa.is_done() && sb.is_done(), "the locate did not finish");
+    (sa.stats(), sb.stats())
+}
+
 /// Drives one audit between two peers, the way the hub does.
 fn audit(a: &Peer, b: &Peer, fs: &RealFs) -> (SessionStats, SessionStats) {
     let mut sa = Session::new(fs, &a.index, FOLDER, &a.root);

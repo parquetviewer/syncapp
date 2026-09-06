@@ -12,7 +12,7 @@ MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files an
 85.27 GiB to byte-identical agreement on both sides, verified by sampled
 SHA-256.
 
-Status: working and in daily use. 209 tests.
+Status: working and in daily use. 210 tests.
 
 ```
 cargo build --release
@@ -67,7 +67,9 @@ Six things there can act:
 - **Check** — compares the two folders outright: both sides sum a 256-bit
   fingerprint over every path and content hash, and they match exactly when the
   folders hold the same files. Moves nothing. A count agrees by coincidence;
-  this does not.
+  this does not. When they differ, «find where» walks the tree with the same
+  summary — one exchange per level, every subfolder of the level at once — and
+  names the subfolders the difference is in.
 - **A subfolder** — pick one with the folder button and both buttons work on
   that alone. A folder something writes to all day never reports agreement, and
   the question a person has is usually about the part they were just working in.
@@ -201,7 +203,7 @@ peer releases one more — a peer that is answering is a peer that has room.
 cargo test
 ```
 
-209 of them, and the interesting ones are not unit tests. `SimNet` runs the
+210 of them, and the interesting ones are not unit tests. `SimNet` runs the
 protocol under reordering, duplication and partition; `SimFs` runs the applier
 against a filesystem that models crash semantics honestly; the semantics suite
 drives two real peers through real files and asserts the thing that matters —

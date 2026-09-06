@@ -66,6 +66,9 @@ pub struct PeerView {
     /// The last answer to "are these two folders actually the same", if one has
     /// been asked for since this daemon started.
     pub audit: Option<AuditView>,
+    /// Where the folders differ, one level of the tree at a time, when the
+    /// page asked. The page descends: it asks about the children that differ.
+    pub locate: Option<LocateView>,
     /// The peer's guard refused this side's deletions: how many, and why in
     /// its own words. The reason the folders still differ after a sync — on
     /// the machine whose panel is being watched, which is not the one that
@@ -181,6 +184,9 @@ pub struct Status {
     /// Set by the panel's check button. Same shape as `sync_requested`, and for
     /// the same reason: the panel leaves a note, the loop does the work.
     pub audit_requested: bool,
+    /// Set by the page's "find where" search: one level of the tree, under
+    /// `requested_scope`. Same shape as the check, one exchange, nothing moved.
+    pub locate_requested: bool,
     /// Which subtree the pending request is about; empty is the whole folder.
     ///
     /// Shared by both buttons because only one request is ever outstanding: the
@@ -217,6 +223,28 @@ pub struct Status {
 
 /// Built outside the peer map: nesting it inline pushed `json!` past its
 /// recursion limit, and a helper reads better than raising one.
+/// One level of "where do they differ", as the page reads it.
+#[derive(Debug, Clone)]
+pub struct LocateView {
+    pub scope: String,
+    pub at: u64,
+    pub same: u64,
+    /// `(name, files here, files there)`; `None` is "no entry at all on that
+    /// side". An empty name is the files lying directly in the scope.
+    pub differing: Vec<(String, Option<u64>, Option<u64>)>,
+}
+
+fn locate_json(l: &LocateView) -> Value {
+    json!({
+        "scope": l.scope,
+        "at": l.at,
+        "same": l.same,
+        "differing": l.differing.iter().map(|(name, ours, theirs)| json!({
+            "name": name, "ours": ours, "theirs": theirs,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn audit_json(a: &AuditView) -> Value {
     json!({
         "scope": a.scope,
@@ -288,6 +316,7 @@ impl Status {
                 })).collect::<Vec<_>>(),
                 "rate": p.rate,
                 "audit": p.audit.as_ref().map(audit_json),
+                "locate": p.locate.as_ref().map(locate_json),
                 "held_by_peer": p.held_by_peer.as_ref().map(|h| json!({
                     "deletions": h.deletions, "reason": h.reason,
                 })),
@@ -406,6 +435,37 @@ fn handle(
         } else {
             format!("запрошена синхронизация «{scope}»")
         });
+        let body = json!({ "ok": true, "reachable": reachable }).to_string();
+        return respond(stream, 200, "application/json", body.as_bytes());
+    }
+
+    // Asking where the two folders differ, one level under a prefix. Same
+    // token and same refusals as the check: it is the check, per child.
+    if method == "POST" && path.starts_with("/locate") {
+        if field(path, "token") != token {
+            return respond(stream, 403, "text/plain", b"bad token");
+        }
+        let Some(scope) = scope_of(path) else {
+            let body = json!({ "ok": false, "reason": "так подпапку не назвать" }).to_string();
+            return respond(stream, 200, "application/json", body.as_bytes());
+        };
+        let mut st = status.lock().unwrap();
+        let reachable = st.peers.iter().filter(|p| p.address.is_some()).count();
+        if reachable == 0 {
+            let body = json!({
+                "ok": false,
+                "reason": if st.peers.is_empty() { "никто не спарен" } else { "пир не найден в сети" },
+            })
+            .to_string();
+            return respond(stream, 200, "application/json", body.as_bytes());
+        }
+        if st.peers.iter().any(|p| p.syncing) {
+            let body =
+                json!({ "ok": false, "reason": "идёт синхронизация — поищу после" }).to_string();
+            return respond(stream, 200, "application/json", body.as_bytes());
+        }
+        st.locate_requested = true;
+        st.requested_scope = scope;
         let body = json!({ "ok": true, "reachable": reachable }).to_string();
         return respond(stream, 200, "application/json", body.as_bytes());
     }

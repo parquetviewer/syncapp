@@ -121,6 +121,9 @@
   .check .same { color: var(--ok); }
   .check .diff { color: var(--warn); }
   .check small { color: var(--dim); display: block; margin-top: 3px; }
+  .check a.go { color: var(--accent); cursor: pointer; text-decoration: underline dotted;
+                text-underline-offset: 3px; }
+  #locate div { margin-top: 2px; }
   .stats .open-conf { cursor: pointer; text-decoration: underline dotted;
                       text-underline-offset: 3px; }
   .stats .open-conf:hover { filter: brightness(1.25); }
@@ -177,6 +180,7 @@
   </div></div>
   <div id="checkmsg" class="check"></div>
   <div id="checkerr" class="check"></div>
+  <div id="locate" class="check"></div>
 
   <div id="modal"><div class="box">
     <h3>Конфликты <span id="modal-count" class="hint"></span>
@@ -317,7 +321,9 @@ function render(s) {
       <div class="stats" style="margin-top:${showBar ? 0 : 8}px">
         ${showBar ? `<span style="color:var(--fg)">${bytes(myBytes)} из ${bytes(theirBytes)}${behindBytes ? ` (<b>${pctBytes}%</b>)` : ''}</span>` : ''}
         ${showBar ? `<span>файлов <b>${num(mine)}</b> из <b>${num(theirs)}</b>${behind ? ` — не хватает ${num(behind)}` : ''}</span>` : ''}
-        ${theirs > 0 && behind === 0 && !behindBytes ? `<span>обе папки по <b>${num(mine)}</b> файлов, ${bytes(myBytes)}</span>` : ''}
+        ${theirs > 0 && behind === 0 && !behindBytes ? (mine === theirs
+            ? `<span>обе папки по <b>${num(mine)}</b> файлов, ${bytes(myBytes)}</span>`
+            : `<span>файлов здесь <b>${num(mine)}</b>, там <b>${num(theirs)}</b></span>`) : ''}
         ${p.rate ? `<span style="color:var(--fg)">скорость <b>${speed(p.rate)}</b></span>` : ''}
         <span>принято <b>${bytes(p.bytes_received)}</b></span>
         <span>отдано файлов <b>${num(p.files_sent)}</b></span>
@@ -403,7 +409,7 @@ function syncButton(s) {
       const held = (s.peers || []).map(p => p.held_by_peer).find(Boolean);
       msg.textContent = held
         ? `синхронизация прошла, но вторая машина придержала ${num(held.deletions)} удалений — разреши их на её панели`
-        : 'синхронизация прошла, но папки уже различаются — в них продолжается запись';
+        : 'синхронизация прошла, но папки уже различаются — нажми «найти где» под проверкой';
       msg.className = 'hint';
     } else {
       // Проверка не состоялась (пир ушёл сразу после передачи) — сказать
@@ -723,7 +729,12 @@ function checkPanel(s) {
   const out = $('checkmsg'), btn = $('check');
   const p = (s.peers || []).find(p => p.audit);
   if (!p) return;
+  // Пока идёт поиск, сюда приходят вердикты по подпапкам одна за другой;
+  // заголовок остаётся про всю папку, а ход поиска рисует сам поиск.
+  if (locating) return;
   const a = p.audit;
+  // Сошлось целиком — старому списку различий больше нечего сообщать.
+  if (a.agree && !a.scope) { $('locate').className = 'check'; $('locate').innerHTML = ''; }
   const what = a.scope ? `«${esc(a.scope)}»` : 'папки';
   const html = a.agree
     ? `<span class="same">${what} совпада${a.scope ? 'ет' : 'ют'}</span> — <b>${num(a.ours_files)}</b> файлов,
@@ -737,7 +748,7 @@ function checkPanel(s) {
          ? ` — вторая машина придержала ${num(p.held_by_peer.deletions)} наших удалений; разреши их на её панели`
          : a.ours_files === a.theirs_files
            ? ' — счёт одинаковый, а содержимое нет: нажми «Синхронизировать»'
-           : ' — нажми «Синхронизировать»'}</small>`;
+           : ' — нажми «Синхронизировать»'}${a.scope ? '' : ' · <a id="locate-go" class="go">найти где</a>'}</small>`;
   if (html !== shownAudit) {
     shownAudit = html;
     out.innerHTML = html;
@@ -750,6 +761,120 @@ function checkPanel(s) {
     }
   }
   btn.disabled = false;
+}
+
+// ---- «найти где»: та же сводка, по подпапкам, один обмен на уровень ----
+//
+// «Папки различаются» без адреса — вопрос, а не ответ. Три вечера подряд за
+// ним стояла одна подпапка, в которую что-то писало (живая база, логи), и
+// каждый раз её искали руками. Проверять подпапки по одной нельзя: в корне
+// этой папки их 510, по обмену на каждую — четверть часа. Поэтому демон
+// считает сводку сразу по всем подпапкам уровня за один проход и обменивается
+// списком; страница получает, какие из них различаются, и спрашивает дальше
+// только про них — до самых глубоких.
+//
+// Уровни идут по одному: демон отвечает на один за раз, а во время
+// синхронизации отказывает — тогда поиск останавливается и говорит почему.
+let locating = false;
+let locateStop = false;
+const LOCATE_LEVELS = 40, LOCATE_DEPTH = 8, LOCATE_FANOUT = 12;
+
+$('checkmsg').addEventListener('click', e => {
+  if (e.target.closest('#locate-go')) locate();
+});
+$('locate').addEventListener('click', e => {
+  if (e.target.closest('#locate-stop')) locateStop = true;
+});
+
+async function statusNow() {
+  return (await fetch('/status.json', { cache: 'no-store' })).json();
+}
+
+// Один уровень: просим и ждём ответ именно про этот префикс, не старее
+// просьбы — по часам демона, потому что метки ставит он.
+async function locateLevel(path) {
+  const since = (await statusNow()).now || 0;
+  const j = await (await fetch('/locate?token=' + encodeURIComponent(TOKEN)
+    + '&path=' + encodeURIComponent(path), { method: 'POST' })).json();
+  if (!j.ok) return { refused: j.reason || 'демон отказал' };
+  for (let i = 0; i < 300; i++) {
+    await new Promise(res => setTimeout(res, 400));
+    if (locateStop) return null;
+    const s = await statusNow();
+    const p = (s.peers || []).find(p => p.locate && p.locate.scope === path && p.locate.at >= since);
+    if (p && !p.syncing) return p.locate;
+  }
+  return { refused: 'нет ответа про «' + path + '»' };
+}
+
+function locateRender(lines, done) {
+  const box = $('locate');
+  box.className = 'check on';
+  box.innerHTML = lines.join('') + (done ? '' : ' <a id="locate-stop" class="go">стоп</a>');
+}
+
+const cnt = n => n === null || n === undefined ? 'ничего' : num(n) + ' файлов';
+
+async function locate() {
+  if (locating) return;
+  locating = true; locateStop = false;
+  $('check').disabled = true;
+  let levels = 0, current = '', refused = null;
+  const found = [];   // {path, ours, theirs, direct} или {path, why}
+  const progress = () => locateRender([`<div>ищу, где различаются — уровней пройдено:
+    <b>${levels}</b>${current ? ', смотрю «' + esc(current) + '»' : ''}…</div>`], false);
+
+  async function walk(path, depth) {
+    current = path || 'корень'; progress();
+    const l = await locateLevel(path);
+    levels++;
+    if (l === null) return;
+    if (l.refused) { refused = l.refused; return; }
+    const kids = l.differing || [];
+    if (!kids.length) {
+      found.push({ path, why: 'сводки подпапок сошлись, а папка целиком — нет: в неё писали во время поиска' });
+      return;
+    }
+    for (const k of kids.slice(0, LOCATE_FANOUT)) {
+      if (locateStop || refused) return;
+      if (k.name === '') { found.push({ path, direct: true, ours: k.ours, theirs: k.theirs }); continue; }
+      const full = path ? path + '/' + k.name : k.name;
+      const before = found.length;
+      if (depth + 1 < LOCATE_DEPTH && levels < LOCATE_LEVELS && k.ours !== null && k.theirs !== null) {
+        await walk(full, depth + 1);
+      }
+      // Ничего глубже не нашлось (или там нечего сравнивать: одной стороны
+      // нет вовсе) — ответ и есть эта папка.
+      if (found.length === before) found.push({ path: full, ours: k.ours, theirs: k.theirs });
+    }
+    if (kids.length > LOCATE_FANOUT) {
+      found.push({ path, why: `и ещё ${num(kids.length - LOCATE_FANOUT)} различающихся подпапок` });
+    }
+  }
+
+  progress();
+  try { await walk('', 0); } catch { refused = 'страница не смогла опросить демон'; }
+
+  const lines = [];
+  if (found.length) {
+    lines.push('<div>различаются:</div>');
+    for (const f of found) {
+      const name = f.path || 'корень';
+      lines.push(`<div>· <b>${esc(name)}</b>${f.why ? ' — ' + esc(f.why)
+        : (f.direct ? ' — файлы прямо в ней: ' : ' — ') + `здесь ${cnt(f.ours)}, там ${cnt(f.theirs)}`}</div>`);
+    }
+    lines.push(`<small>если в такую папку что-то пишет прямо сейчас — база, логи, кэш, —
+      синхронизация её не сведёт никогда: добавь её в <code>.syncignore</code> в корне папки,
+      обе машины перечитают правила сами. Если это твои файлы — нажми «Синхронизировать»</small>`);
+  }
+  if (refused) lines.push(`<div class="diff">остановлено: ${esc(refused)}</div>`);
+  else if (locateStop) lines.push('<div>остановлено</div>');
+  else if (levels >= LOCATE_LEVELS) lines.push(`<small>уровней было ${LOCATE_LEVELS}, глубже не ходил</small>`);
+  lines.push(`<small>обменов с второй машиной: ${levels}</small>`);
+  locateRender(lines, true);
+
+  locating = false;
+  $('check').disabled = false;
 }
 
 $('sync').addEventListener('click', async () => {

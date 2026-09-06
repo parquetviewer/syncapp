@@ -76,6 +76,10 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
     if s.audit.is_some() {
         into.audit = s.audit.clone();
     }
+    // Carried like the audit: one level of one exchange, the newest one true.
+    if s.locate.is_some() {
+        into.locate = s.locate.clone();
+    }
     // Carried too, and withdrawn by the next session that announced deletions
     // to the peer: a hold describes what the peer did with *that* batch, and a
     // later batch it took without holding says the note is stale. A session
@@ -270,6 +274,22 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         send_all(net, &peer, frames)
     }
 
+    /// Asks a peer where the two folders differ, one level under `prefix`.
+    /// Same shape as a check, and for the same reasons.
+    pub fn locate_with_in<T: Transport>(
+        &mut self,
+        net: &T,
+        peer: PeerId,
+        prefix: &str,
+    ) -> Result<()> {
+        self.retire(&peer);
+        let mut session = self.fresh_session_for(&peer);
+        let frames = session.start_locate_in(prefix)?;
+        self.sessions.insert(peer, session);
+        self.stats.sessions_started += 1;
+        send_all(net, &peer, frames)
+    }
+
     /// Routes everything waiting on the transport and answers it. Returns how
     /// many frames were handled.
     ///
@@ -332,7 +352,10 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             // that asked.
             let opens_conversation = matches!(
                 frame,
-                Frame::Hello { .. } | Frame::Recon(_) | Frame::Audit { answer: false, .. }
+                Frame::Hello { .. }
+                    | Frame::Recon(_)
+                    | Frame::Audit { answer: false, .. }
+                    | Frame::Locate { answer: false, .. }
             );
             if opens_conversation && self.sessions.get(&from).is_some_and(|s| s.is_done()) {
                 self.retire(&from);

@@ -32,10 +32,11 @@ use crate::transfer;
 /// subfolder; 8 added [`Frame::Held`], so the side whose deletions were refused
 /// is told; 9 made a check's `files` the live count, as the greeting's is —
 /// the shape did not change, the meaning did, and two builds comparing a row
-/// count against a file count would call identical folders different. A peer
-/// speaking an older version would decode the new shapes as plausible
-/// nonsense, which is exactly what the version byte exists to prevent.
-pub const VERSION: u8 = 9;
+/// count against a file count would call identical folders different; 10
+/// added [`Frame::Locate`], the check that says where. A peer speaking an
+/// older version would decode the new shapes as plausible nonsense, which is
+/// exactly what the version byte exists to prevent.
+pub const VERSION: u8 = 10;
 
 /// Refuses to allocate for a length a peer merely claims.
 ///
@@ -152,6 +153,21 @@ pub enum Frame {
         answer: bool,
     },
 
+    /// "Here is one summary per subfolder of this prefix. Which of yours differ?"
+    ///
+    /// The whole-folder check says *that* two folders differ and nothing about
+    /// where, and checking subfolders one at a time costs a round trip each —
+    /// 510 at the root of the folder that motivated this. One pass over the
+    /// range yields a summary for every immediate child at once; one exchange
+    /// per level names the children that differ, and the next level is asked
+    /// about only those. Same shape as a check: `answer` is false for the
+    /// asking, true for the reply, and both sides keep the comparison.
+    Locate {
+        prefix: String,
+        children: Vec<recon::ChildClaim>,
+        answer: bool,
+    },
+
     /// "I refused to apply this many of your deletions." Nothing was deleted.
     ///
     /// The deletion guard holds a batch that looks like an accident, and it
@@ -183,6 +199,7 @@ impl Frame {
             Frame::Blocks { .. } => "blocks",
             Frame::Folder { .. } => "folder",
             Frame::Audit { .. } => "audit",
+            Frame::Locate { .. } => "locate",
             Frame::Held { .. } => "held",
             Frame::Done => "done",
             Frame::Error(_) => "error",

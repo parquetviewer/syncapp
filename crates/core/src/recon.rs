@@ -116,6 +116,58 @@ pub fn live_in(index: &Index, folder: FolderId, range: &Range) -> Result<(u64, u
     Ok((files, bytes))
 }
 
+/// One immediate child of a prefix, summarised the way a whole range is.
+///
+/// `name` is the subfolder's name, or empty for the files lying directly in
+/// the prefix. `files` counts live ones; the fingerprint covers tombstones
+/// too, like every other fingerprint here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildClaim {
+    pub name: String,
+    pub files: u64,
+    pub fingerprint: Fingerprint,
+}
+
+/// One summary per immediate child of a range, in a single pass over it.
+///
+/// This is how "where do they differ" is answered in one exchange per level
+/// rather than one check per subfolder. Checking subfolders one at a time
+/// costs a round trip each, and the folder that motivated this has 510 of
+/// them at its root — a quarter of an hour to answer a question one pass over
+/// the index answers in seconds. The two sides swap these lists, the children
+/// whose summaries differ are the answer for this level, and only those are
+/// asked about at the next.
+pub fn children_in(index: &Index, folder: FolderId, range: &Range) -> Result<Vec<ChildClaim>> {
+    // `lo` is "prefix/" for a subfolder and empty for the whole folder, so
+    // what follows it is the path relative to the prefix.
+    let skip = range.lo.len();
+    let mut acc: std::collections::BTreeMap<String, (u64, Fingerprint)> =
+        std::collections::BTreeMap::new();
+    index.for_range(folder, &range.lo, range.hi.as_deref(), |path, meta| {
+        let rel = path.get(skip..).unwrap_or("");
+        let name = match rel.find('/') {
+            Some(i) => &rel[..i],
+            None => "",
+        };
+        let e = acc
+            .entry(name.to_string())
+            .or_insert((0, Fingerprint::ZERO));
+        if !meta.is_deleted() {
+            e.0 += 1;
+        }
+        e.1.add(Fingerprint::of(path, &meta.recon_hash()));
+        Ok(())
+    })?;
+    Ok(acc
+        .into_iter()
+        .map(|(name, (files, fingerprint))| ChildClaim {
+            name,
+            files,
+            fingerprint,
+        })
+        .collect())
+}
+
 /// Half-open range of paths: `lo` included, `hi` excluded. `hi` of `None` runs
 /// to the end of the key space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
