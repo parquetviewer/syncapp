@@ -19,6 +19,7 @@ pub const CONTROL_DIR: &str = ".syncapp";
 
 pub mod applier;
 pub mod fs;
+pub mod held;
 pub mod hub;
 pub mod identity;
 pub mod ignore_rules;

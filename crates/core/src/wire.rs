@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::Hash;
+use crate::index::ContentHash;
 use crate::recon;
 use crate::transfer;
 
@@ -33,10 +33,15 @@ use crate::transfer;
 /// is told; 9 made a check's `files` the live count, as the greeting's is —
 /// the shape did not change, the meaning did, and two builds comparing a row
 /// count against a file count would call identical folders different; 10
-/// added [`Frame::Locate`], the check that says where. A peer speaking an
-/// older version would decode the new shapes as plausible nonsense, which is
-/// exactly what the version byte exists to prevent.
-pub const VERSION: u8 = 10;
+/// added [`Frame::Locate`], the check that says where; 11 gave
+/// [`Frame::Held`] the paths, so the side whose deletions were refused can
+/// see which; 12 gave [`Frame::BlockMap`] the content hash, so a conflict
+/// over a large file is decided on the same number by both sides; 13 gave
+/// every version vector the hash of the bytes it was edited from, so an edit
+/// of exactly what the other side holds is not mistaken for a rival. A peer
+/// speaking an older version would decode the new shapes as plausible
+/// nonsense, which is exactly what the version byte exists to prevent.
+pub const VERSION: u8 = 13;
 
 /// Refuses to allocate for a length a peer merely claims.
 ///
@@ -99,9 +104,14 @@ pub enum Frame {
     /// Carries the version for the same reason a bundle does: the receiver has
     /// to decide whether it wants this file before it spends a round trip on
     /// the blocks.
+    ///
+    /// And the content hash, read in the same pass as the blocks, because that
+    /// decision compares content hashes. A bundle's receiver hashes the bytes
+    /// it was given; a block map's receiver has no bytes yet.
     BlockMap {
         path: String,
-        blocks: Vec<Hash>,
+        blocks: Vec<transfer::BlockHash>,
+        hash: ContentHash,
         version: crate::versions::VersionVector,
     },
 
@@ -176,7 +186,15 @@ pub enum Frame {
     /// panel could only report that the folders still differ. Measured live as
     /// "различаются" after every sync, with the reason sitting in a log on the
     /// other side of the room. Sent with the running total whenever it grows.
-    Held { deletions: u64, reason: String },
+    ///
+    /// `paths` names them — every one up to
+    /// [`crate::session::HELD_PATHS_SENT`], an even sample past that — because
+    /// a count told the person who did the deleting nothing they could check.
+    Held {
+        deletions: u64,
+        reason: String,
+        paths: Vec<String>,
+    },
 
     /// Nothing further from this side.
     Done,

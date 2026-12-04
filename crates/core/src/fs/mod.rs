@@ -87,6 +87,56 @@ pub struct Meta {
     pub file_id: u64,
 }
 
+/// Copies `from` to `to` a chunk at a time and makes the copy durable — its
+/// bytes, then its name — before returning. `false` when there was nothing at
+/// `from` to copy.
+///
+/// For the two places a copy is the only thing standing between a file and its
+/// loss: the trash, before a deletion, and the conflict quarantine, before the
+/// winning version replaces the losing one under the same name. Both used to
+/// be written without a flush, and the quarantine without one at all — so a
+/// power cut after the winner's rename landed could take the only copy of the
+/// loser with it. A chunk at a time so a 20 GiB file costs a chunk of memory.
+pub fn copy_durably<F: FileSystem>(fs: &F, from: &Path, to: &Path) -> Result<bool> {
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let first = match fs.read_at(from, 0, CHUNK) {
+        Ok(c) => c,
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Some(parent) = to.parent() {
+        fs.create_dir_all(parent)?;
+    }
+    let mut h = fs.create(to)?;
+    let mut chunk = first;
+    let mut offset = 0u64;
+    while !chunk.is_empty() {
+        offset += chunk.len() as u64;
+        fs.write_all(&mut h, &chunk)?;
+        chunk = match fs.read_at(from, offset, CHUNK) {
+            Ok(c) => c,
+            // Vanished mid-copy: keep the prefix, which beats nothing.
+            Err(e) if e.is_not_found() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+    }
+    fs.flush_file(&h)?;
+    fs.barrier(&h)?;
+    fs.close(h)?;
+    if let Some(parent) = to.parent() {
+        fs.sync_dir(parent)?;
+        // The trash and the quarantine are created on first use, and a new
+        // directory's own name is no more durable than a file's until its
+        // parent is synced too.
+        if let Some(grand) = parent.parent()
+            && !grand.as_os_str().is_empty()
+        {
+            fs.sync_dir(grand)?;
+        }
+    }
+    Ok(true)
+}
+
 /// Every filesystem operation the engine is allowed to perform.
 ///
 /// The set is deliberately small. Anything not here cannot be crash-tested, so
@@ -137,6 +187,15 @@ pub trait FileSystem: Send + Sync {
     /// finished file goes through [`crate::applier::Applier`] like everything
     /// else.
     fn write_at(&self, path: &Path, offset: u64, buf: &[u8]) -> Result<()>;
+
+    /// Cuts a file, or zero-extends it, to exactly `len` bytes.
+    ///
+    /// For partial files too, with the same lack of durability: [`write_at`]
+    /// never shortens anything, so a partial staged for a longer version of a
+    /// file would otherwise keep that version's bytes past the new end.
+    ///
+    /// [`write_at`]: FileSystem::write_at
+    fn set_len(&self, path: &Path, len: u64) -> Result<()>;
     fn metadata(&self, path: &Path) -> Result<Meta>;
     fn exists(&self, path: &Path) -> bool;
 

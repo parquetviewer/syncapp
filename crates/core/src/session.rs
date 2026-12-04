@@ -20,25 +20,34 @@
 //! recorded, so the second session simply has less to do. That property is
 //! tested by killing a session halfway and running another.
 //!
-//! # What this deliberately does not do
+//! # Deletions, and the brake on them
 //!
-//! **Deletions do not propagate.** Both sides converge to the *union* of what
-//! they hold. Telling "this peer never had the file" from "this peer deleted
-//! it" needs tombstones, and without them a peer that has not yet received a
-//! file is indistinguishable from one that deleted it — so propagating
-//! deletions now would mean deleting files that were merely late. The version
-//! vectors from Phase 2 are the machinery for it; wiring them up is its own
-//! piece of work, and pretending otherwise would be worse than saying so.
+//! A deleted file is a tombstone row, so "this peer deleted it" and "this peer
+//! has not received it yet" are different claims, and a deletion travels the
+//! same road as an edit. What it does not do is apply the moment it lands:
+//! deletions wait for the end of the session and go before the
+//! [`DeletionGuard`] as one batch, so a peer whose folder was emptied cannot
+//! empty this one a wave at a time. A batch the guard holds stays held, path
+//! by path, until a person approves exactly that batch — see
+//! [`crate::held`] for how the panel shows them what they are approving.
+//!
+//! # Nothing from the wire is trusted with a path
+//!
+//! Every path a peer names is checked before it is read, written or deleted
+//! here — see [`crate::walk::is_safe_rel`] — and blocks are served only for
+//! files the index holds. Pairing trusts a device with a folder, not with the
+//! machine the folder is on.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::applier::{Applier, FileSpec};
 use crate::fs::FileSystem;
-use crate::index::{FileMeta, FolderId, Hash, Index, TOMBSTONE_HASH};
+use crate::index::{Claim, ContentHash, FileMeta, FolderId, Index, Intent};
 use crate::net::{PeerId, Transport};
 use crate::recon::{self, Divergence, Reconciler};
-use crate::safety::{DeletionGuard, Trash, Verdict as GuardVerdict};
+use crate::safety::{DeletionGuard, DeletionSet, Trash, Verdict as GuardVerdict};
 use crate::transfer::{self, BUNDLE_TARGET, Receiver, Route, Sender, route_for};
 use crate::versions::{self, Resolution, Side, VersionVector};
 use crate::wire::Frame;
@@ -90,6 +99,15 @@ pub const FETCH_WAVE: usize = 1_000;
 /// now takes longer rather than saturating the link and destroying itself.
 pub const RECON_WINDOW: usize = 8;
 
+/// Held paths named in a [`Frame::Held`], at most.
+///
+/// Enough for the other machine to show what it deleted that this one is
+/// holding, and how much of it was really a move; bounded, because the batch
+/// this matters most for — a wiped folder — is two million paths. Past this
+/// the frame carries an evenly spaced sample, which keeps the directory
+/// breakdown honest in proportion if not in count.
+pub const HELD_PATHS_SENT: usize = 50_000;
+
 /// Items per reconciliation frame. One exchange can legitimately carry the
 /// whole difference — a first sync against an empty peer lists *everything* —
 /// and at ~110 bytes per item the real corpus would be a ~180 MB frame against
@@ -123,6 +141,29 @@ enum Verdict {
 struct Incoming {
     version: VersionVector,
     quarantine: bool,
+    /// The content hash the peer read alongside the block map: what the file
+    /// will hash to once assembled, and what the index records for it.
+    hash: ContentHash,
+}
+
+/// Blocks of large files asked for at once, across every file in the session.
+///
+/// The peer reads each requested block into memory before it can send it, so
+/// this is what bounds its memory, and it is a bound worth having: the first
+/// version asked for every missing block of a file in one request, and a file
+/// missing entirely is every block — a 20 GiB video became a 20 GiB
+/// allocation on the machine serving it, and a wave of large files the sum of
+/// them. Each arriving block buys the next one, so the window never empties
+/// while the link is moving.
+pub const BLOCKS_IN_FLIGHT: usize = 64;
+
+/// A large file's block map, and which of its blocks are still to come.
+struct Pending {
+    map: Vec<transfer::BlockHash>,
+    /// Missing and not yet asked for.
+    queued: std::collections::BTreeSet<u32>,
+    /// Asked for and not yet arrived.
+    asked: std::collections::BTreeSet<u32>,
 }
 
 /// One path where both sides edited and a winner had to be picked.
@@ -144,6 +185,11 @@ pub struct ConflictNote {
     /// aside. Relative to the folder. `None` means our copy won, or the losing
     /// side held a deletion and there were no bytes to keep.
     pub set_aside: Option<String>,
+    /// The two versions that met, as this side saw them. The same pair meeting
+    /// again in the next sync is never two people: see
+    /// [`crate::hub::repeated_conflicts`].
+    pub ours: Claim,
+    pub theirs: Claim,
 }
 
 /// What an audit found: whether the two folders actually hold the same files,
@@ -176,6 +222,13 @@ pub struct PeerHold {
     pub deletions: u64,
     /// The guard's own words for why.
     pub reason: String,
+    /// Which paths, up to [`HELD_PATHS_SENT`] of them. Behind an `Arc`
+    /// because stats are cloned every tick and this can be fifty thousand
+    /// strings.
+    pub paths: Arc<Vec<String>>,
+    /// Names those paths, as [`DeletionSet::id`] does — the same id the
+    /// holding side shows whenever every path was sent.
+    pub id: u64,
 }
 
 /// Where two folders differ, one level at a time: the children of a prefix
@@ -194,13 +247,17 @@ pub struct Locate {
     pub same: u64,
 }
 
-/// One child that differs. A side that has no entry at all for the child —
-/// not even a tombstone — has `None` for its count.
+/// One child that differs: a subfolder, or a file lying directly in the
+/// prefix (`file`). A side that has no entry at all for the child — not even a
+/// tombstone — has `None` for its counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocateEntry {
     pub name: String,
+    pub file: bool,
     pub ours_files: Option<u64>,
     pub theirs_files: Option<u64>,
+    pub ours_bytes: Option<u64>,
+    pub theirs_bytes: Option<u64>,
 }
 
 /// How many differing children a [`Locate`] lists. Enough to act on, bounded
@@ -227,24 +284,33 @@ impl Locate {
                     }
                     LocateEntry {
                         name: o.name.clone(),
+                        file: o.file || t.file,
                         ours_files: Some(o.files),
                         theirs_files: Some(t.files),
+                        ours_bytes: Some(o.bytes),
+                        theirs_bytes: Some(t.bytes),
                     }
                 }
                 (Some(o), t) if t.is_none_or(|t| o.name < t.name) => {
                     i += 1;
                     LocateEntry {
                         name: o.name.clone(),
+                        file: o.file,
                         ours_files: Some(o.files),
                         theirs_files: None,
+                        ours_bytes: Some(o.bytes),
+                        theirs_bytes: None,
                     }
                 }
                 (_, Some(t)) => {
                     j += 1;
                     LocateEntry {
                         name: t.name.clone(),
+                        file: t.file,
                         ours_files: None,
                         theirs_files: Some(t.files),
+                        ours_bytes: None,
+                        theirs_bytes: Some(t.bytes),
                     }
                 }
                 (Some(_), None) => unreachable!("covered by the arm above"),
@@ -280,7 +346,8 @@ pub struct SessionStats {
     pub blocks_skipped: u64,
     /// Deletions announced to the peer.
     pub deletions_sent: u64,
-    /// Deletions applied here, files moved to the trash first.
+    /// Deletions applied here: files moved to the trash. A tombstone recorded
+    /// for a path that held nothing here is not counted.
     pub deletions_applied: u64,
     /// Deletions the guard refused to apply. Nothing was removed.
     pub deletions_held: u64,
@@ -319,11 +386,16 @@ pub struct SessionStats {
     /// few large files moves gigabytes while its file count stands still for
     /// minutes, because a file exists only once its last block lands.
     pub peer_bytes: u64,
-    /// Frames carrying content that were dropped because the folder is
-    /// send-only. Should stay at zero — a peer that reconciled with a source
-    /// folder is never asked for anything, so anything counted here means the
-    /// other side sent data nobody requested.
+    /// Content that was dropped rather than applied: because the folder is
+    /// send-only, because it arrived before any greeting, or because its path
+    /// would land outside the folder. Should stay at zero — anything counted
+    /// here is the other side sending what nobody asked for, or what nobody
+    /// may write.
     pub refused_incoming: u64,
+    /// Paths that met the same two versions in conflict in two syncs running.
+    /// Set by the hub, which is what sees one sync after another. See
+    /// [`crate::hub::repeated_conflicts`].
+    pub repeated_conflicts: Vec<String>,
 }
 
 /// One side of a sync conversation.
@@ -342,14 +414,21 @@ pub struct Session<'a, F: FileSystem> {
     /// this side scopes both.
     scope: recon::Range,
     /// What the peer holds that this side lacks and this wave has asked for.
-    need: BTreeMap<String, Hash>,
+    need: BTreeMap<String, Claim>,
     /// Every path any wave has asked for, so the next wave never re-asks.
     requested: std::collections::BTreeSet<String>,
-    /// Block maps of large files asked for and not yet complete.
+    /// Large files asked for and not yet complete: their block maps, and which
+    /// blocks are still to come.
     ///
-    /// Only the maps. The blocks themselves go straight into a partial file on
-    /// disk, so they survive the session that fetched them.
-    pending_blocks: BTreeMap<String, Vec<Hash>>,
+    /// Only that. The blocks themselves go straight into a partial file on
+    /// disk, so they survive the session that fetched them — and which ones
+    /// have landed is tracked here rather than re-derived from the disk. The
+    /// first version re-hashed the whole partial on every arriving frame,
+    /// which is quadratic in the size of the file: a gigabyte took some 130
+    /// gigabytes of hashing to receive, and a file of several never finished.
+    pending_blocks: BTreeMap<String, Pending>,
+    /// Blocks asked for across all of them. See [`BLOCKS_IN_FLIGHT`].
+    blocks_asked: usize,
     /// Decisions already made about those files, waiting on their blocks.
     incoming: BTreeMap<String, Incoming>,
     /// How much deletion is too much to apply without asking.
@@ -371,8 +450,20 @@ pub struct Session<'a, F: FileSystem> {
     backlog: std::collections::VecDeque<Frame>,
     /// Why a batch of deletions was refused, if one was.
     held: Option<String>,
+    /// Which paths were refused, all of them, in the order they arrived. The
+    /// count alone gave a person nothing to decide with.
+    held_paths: Vec<String>,
     /// The held count the peer has been told, so it hears each increase once.
     announced_held: u64,
+    /// A batch a person read and approved, path by path. Deletions in it go
+    /// through whatever the guard thinks; the rest are judged as usual.
+    approved: Option<Arc<DeletionSet>>,
+    /// How many deletions this session applied on the strength of that
+    /// approval, which is what spends it.
+    approved_applied: u64,
+    /// Files this session removed on the guard's say-so rather than a
+    /// person's: what the guard counts a later batch in this session with.
+    unasked_removed: u64,
     /// Deletions the peer has propagated and this side has agreed to, waiting
     /// for the end of the session to be applied as one. See
     /// [`Session::apply_deletions`] for why none of them goes early.
@@ -400,6 +491,9 @@ pub struct Session<'a, F: FileSystem> {
     /// The folder's `.syncignore`, loaded once per session so both directions
     /// of the exchange agree with the scanner about what does not exist.
     rules: Option<crate::ignore_rules::IgnoreRules>,
+    /// This machine's id, for recording an edit the index has not seen yet.
+    /// See [`Session::freshen`].
+    device: Option<PeerId>,
 }
 
 impl<'a, F: FileSystem> Session<'a, F> {
@@ -420,12 +514,17 @@ impl<'a, F: FileSystem> Session<'a, F> {
             need: BTreeMap::new(),
             requested: std::collections::BTreeSet::new(),
             pending_blocks: BTreeMap::new(),
+            blocks_asked: 0,
             incoming: BTreeMap::new(),
             guard: DeletionGuard::default(),
             send_only: false,
             backlog: std::collections::VecDeque::new(),
             held: None,
+            held_paths: Vec::new(),
             announced_held: 0,
+            approved: None,
+            approved_applied: 0,
+            unasked_removed: 0,
             deferred_deletions: Vec::new(),
             stats: SessionStats::default(),
             greeted: false,
@@ -434,6 +533,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
             peer_bytes: 0,
             peer_done: false,
             rules,
+            device: None,
         }
     }
 
@@ -463,10 +563,30 @@ impl<'a, F: FileSystem> Session<'a, F> {
         self
     }
 
-    /// The guard this session runs under. For the hub, which needs to know
-    /// whether a session it is retiring was the one an approval was given to.
+    /// The guard this session runs under.
     pub fn guard(&self) -> DeletionGuard {
         self.guard
+    }
+
+    /// Lets through exactly these deletions, whatever the guard makes of
+    /// them: a person has read the batch and said it is meant. Anything the
+    /// peer wants deleted outside it is judged as though there were no
+    /// approval at all.
+    pub fn approved_deletions(mut self, set: Arc<DeletionSet>) -> Self {
+        self.approved = Some(set);
+        self
+    }
+
+    /// The approval this session carries, if any. For the hub, which spends
+    /// an approval only on the session it was given to.
+    pub fn approval(&self) -> Option<&Arc<DeletionSet>> {
+        self.approved.as_ref()
+    }
+
+    /// Deletions applied because they were approved, rather than because the
+    /// guard let them through.
+    pub fn approved_applied(&self) -> u64 {
+        self.approved_applied
     }
 
     /// Serve this folder and never write to it.
@@ -481,9 +601,23 @@ impl<'a, F: FileSystem> Session<'a, F> {
         self
     }
 
+    /// This machine's device id. With it, a file whose disk no longer matches
+    /// the index is indexed before anything is decided about it — see
+    /// [`Session::freshen`]. Every daemon sets it; without it the session
+    /// trusts the index as it stands.
+    pub fn device(mut self, device: PeerId) -> Self {
+        self.device = Some(device);
+        self
+    }
+
     /// Why deletions were refused, if they were. `None` when nothing was held.
     pub fn held_reason(&self) -> Option<&str> {
         self.held.as_deref()
+    }
+
+    /// Which paths were refused — every one, as many as `deletions_held`.
+    pub fn held_paths(&self) -> &[String] {
+        &self.held_paths
     }
 
     /// Both sides have run out of things to say.
@@ -659,8 +793,18 @@ impl<'a, F: FileSystem> Session<'a, F> {
             // about it here — the decision is the other machine's to make —
             // but it is the answer to "why do the folders still differ", and
             // it has to reach the panel on this side.
-            Frame::Held { deletions, reason } => {
-                self.stats.peer_held = Some(PeerHold { deletions, reason });
+            Frame::Held {
+                deletions,
+                reason,
+                paths,
+            } => {
+                let id = DeletionSet::new(paths.iter().map(String::as_str)).id();
+                self.stats.peer_held = Some(PeerHold {
+                    deletions,
+                    reason,
+                    paths: Arc::new(paths),
+                    id,
+                });
                 Vec::new()
             }
 
@@ -759,6 +903,17 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 Vec::new()
             }
 
+            // Content before any greeting is content nobody asked for: files
+            // are only ever sent in answer to a `Want`, and this side asks
+            // only once a conversation has been opened and its folder
+            // checked. What arrives this way is a frame left over from a
+            // conversation that has been replaced — the hub opens a fresh
+            // session for it — and it used to be written as if requested.
+            Frame::Bundle(_) | Frame::BlockMap { .. } | Frame::Blocks { .. } if !self.greeted => {
+                self.stats.refused_incoming += 1;
+                Vec::new()
+            }
+
             Frame::Bundle(bundle) => {
                 self.absorb_bundle(bundle)?;
                 let mut out = self.finish_if_idle()?;
@@ -766,16 +921,24 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 out
             }
 
+            // A path that would land outside the folder, or in the engine's own
+            // directory, is not taken whatever the peer says. See
+            // [`crate::walk::is_safe_rel`].
+            Frame::BlockMap { ref path, .. } if !crate::walk::is_safe_rel(path) => {
+                self.stats.refused_incoming += 1;
+                Vec::new()
+            }
+
             Frame::BlockMap {
                 path,
                 blocks,
+                hash: their_hash,
                 version,
             } => {
                 // Decided before a single block is asked for. A large file this
                 // side already has a newer version of is not worth a round trip,
                 // let alone the blocks.
-                let their_hash = whole_hash(&blocks);
-                match self.decide(&path, &their_hash, None, &version)? {
+                match self.decide(&path, Claim::Live(their_hash), None, &version)? {
                     Verdict::Skip => {
                         self.need.remove(&path);
                         self.finish_if_idle()?
@@ -786,6 +949,17 @@ impl<'a, F: FileSystem> Session<'a, F> {
                         self.finish_if_idle()?
                     }
                     Verdict::Take { merged, quarantine } => {
+                        // Declared before a single block is written, so a death
+                        // part-way through a large file is finished by the next
+                        // scan rather than read as a local edit.
+                        self.declare_intents(&[(
+                            path.as_str(),
+                            Intent {
+                                claim: Claim::Live(their_hash),
+                                version: merged.clone(),
+                                at_ns: crate::index::now_ns(),
+                            },
+                        )])?;
                         let receiver = Receiver::new(self.fs, &self.root);
                         let missing = receiver.missing_blocks(&path, &blocks)?;
                         self.stats.blocks_skipped += (blocks.len() - missing.len()) as u64;
@@ -794,6 +968,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                             Incoming {
                                 version: merged,
                                 quarantine,
+                                hash: their_hash,
                             },
                         );
                         if missing.is_empty() {
@@ -802,62 +977,69 @@ impl<'a, F: FileSystem> Session<'a, F> {
                             self.assemble(&path, &blocks)?;
                             self.finish_if_idle()?
                         } else {
-                            self.pending_blocks.insert(path.clone(), blocks);
-                            vec![Frame::WantBlocks {
+                            self.pending_blocks.insert(
                                 path,
-                                indices: missing,
-                            }]
+                                Pending {
+                                    map: blocks,
+                                    queued: missing.into_iter().collect(),
+                                    asked: Default::default(),
+                                },
+                            );
+                            self.ask_blocks()
                         }
                     }
                 }
             }
 
-            // Split, not sent whole. A file missing entirely needs every block,
-            // so one frame carrying the lot would refuse to encode past
-            // `wire::MAX_FRAME` and allocate the whole file on both sides long
-            // before that.
+            // Served as read, a frame's worth at a time, and only for a file
+            // this folder actually offers: a path the index does not hold as a
+            // live file — ignored, cached bytecode, outside the folder, never
+            // there at all — is not read on a peer's say-so. Before, this was
+            // the one request that went straight to the disk, and a peer could
+            // read anything inside the folder or, with `..`, outside it.
             Frame::WantBlocks { path, indices } => {
-                let sender = Sender::new(self.fs, &self.root);
-                let blocks = sender.blocks(&path, &indices)?;
-
-                let mut out = Vec::new();
-                let mut frame: Vec<(u32, Vec<u8>)> = Vec::new();
-                let mut bytes = 0usize;
-                for (index, data) in blocks {
-                    bytes += data.len();
-                    frame.push((index, data));
-                    if bytes >= BUNDLE_TARGET {
-                        out.push(Frame::Blocks {
-                            path: path.clone(),
-                            blocks: std::mem::take(&mut frame),
-                        });
-                        bytes = 0;
+                if !self.serves(&path)? {
+                    Vec::new()
+                } else {
+                    let sender = Sender::new(self.fs, &self.root);
+                    let mut out = Vec::new();
+                    let mut frame: Vec<(u32, Vec<u8>)> = Vec::new();
+                    let mut bytes = 0usize;
+                    // Bounded however many the peer asked for: this side never
+                    // asks for more than the window, so a request past it is
+                    // a peer trying to make this machine read a whole file
+                    // into memory, and what is past the window is not owed.
+                    for index in indices.into_iter().take(BLOCKS_IN_FLIGHT) {
+                        let Some(data) = sender.block(&path, index)? else {
+                            continue;
+                        };
+                        bytes += data.len();
+                        frame.push((index, data));
+                        if bytes >= BUNDLE_TARGET {
+                            out.push(Frame::Blocks {
+                                path: path.clone(),
+                                blocks: std::mem::take(&mut frame),
+                            });
+                            bytes = 0;
+                        }
                     }
+                    if !frame.is_empty() {
+                        out.push(Frame::Blocks {
+                            path,
+                            blocks: frame,
+                        });
+                    }
+                    out
                 }
-                if !frame.is_empty() {
-                    out.push(Frame::Blocks {
-                        path,
-                        blocks: frame,
-                    });
-                }
-                out
             }
 
             // Staged to disk immediately, never accumulated in memory. That is
             // what makes a dropped connection cost the blocks still in flight
             // rather than every block that already arrived.
             Frame::Blocks { path, blocks } => {
-                if let Some(map) = self.pending_blocks.get(&path).cloned() {
-                    let receiver = Receiver::new(self.fs, &self.root);
-                    receiver.stage(&path, &blocks)?;
-                    if receiver.missing_blocks(&path, &map)?.is_empty() {
-                        self.pending_blocks.remove(&path);
-                        self.assemble(&path, &map)?;
-                    }
-                }
-                // Otherwise it was never asked for, or the file is already
-                // assembled and this is a duplicate. Both are ordinary.
-                self.finish_if_idle()?
+                let mut out = self.take_blocks(&path, blocks)?;
+                out.extend(self.finish_if_idle()?);
+                out
             }
 
             // "Nothing more from me" — not "we are finished". This side may
@@ -868,6 +1050,92 @@ impl<'a, F: FileSystem> Session<'a, F> {
             }
         };
         Ok(self.out(out))
+    }
+
+    /// Whether this folder offers `path` to a peer: a path inside it, held by
+    /// the index as a live file, and nothing the rules keep on this machine.
+    fn serves(&self, path: &str) -> Result<bool> {
+        if !crate::walk::is_safe_rel(path) || versions::is_regenerable(path) || self.ignored(path) {
+            return Ok(false);
+        }
+        Ok(self
+            .index
+            .get(self.folder, path)?
+            .is_some_and(|m| !m.is_deleted()))
+    }
+
+    /// Asks for more blocks while the window has room, across every pending
+    /// file in path order. See [`BLOCKS_IN_FLIGHT`].
+    fn ask_blocks(&mut self) -> Vec<Frame> {
+        let mut out = Vec::new();
+        for (path, p) in self.pending_blocks.iter_mut() {
+            let room = BLOCKS_IN_FLIGHT.saturating_sub(self.blocks_asked);
+            if room == 0 {
+                break;
+            }
+            let mut indices = Vec::new();
+            while indices.len() < room {
+                let Some(i) = p.queued.pop_first() else {
+                    break;
+                };
+                p.asked.insert(i);
+                indices.push(i);
+            }
+            if !indices.is_empty() {
+                self.blocks_asked += indices.len();
+                out.push(Frame::WantBlocks {
+                    path: path.clone(),
+                    indices,
+                });
+            }
+        }
+        out
+    }
+
+    /// Stages the blocks that arrived for a pending file, puts the file in
+    /// place once the last has landed, and refills the window.
+    fn take_blocks(&mut self, path: &str, blocks: Vec<(u32, Vec<u8>)>) -> Result<Vec<Frame>> {
+        let Some(p) = self.pending_blocks.get_mut(path) else {
+            // Never asked for, or already assembled and this is a duplicate.
+            // Both are ordinary.
+            return Ok(Vec::new());
+        };
+        // Checked against the map as they land, which is what lets the
+        // bookkeeping be trusted without reading the partial back. `finish`
+        // checks every block once more before anything is put in place.
+        let mut good = Vec::with_capacity(blocks.len());
+        let mut changed = false;
+        for (i, data) in blocks {
+            match p.map.get(i as usize) {
+                Some(h) if transfer::BlockHash::of(&data) == *h => good.push((i, data)),
+                Some(_) => changed = true,
+                None => {}
+            }
+        }
+        Receiver::new(self.fs, &self.root).stage(path, &good)?;
+        for (i, _) in &good {
+            if p.asked.remove(i) {
+                self.blocks_asked = self.blocks_asked.saturating_sub(1);
+            }
+            p.queued.remove(i);
+        }
+        if changed {
+            // The file changed on the peer after it sent the map, so what
+            // arrives now belongs to a version nobody decided to take. Given
+            // up for this session: what was staged stays, and the next
+            // session starts from a fresh map.
+            if let Some(p) = self.pending_blocks.remove(path) {
+                self.blocks_asked = self.blocks_asked.saturating_sub(p.asked.len());
+            }
+            self.incoming.remove(path);
+            self.need.remove(path);
+            return Ok(self.ask_blocks());
+        }
+        if p.queued.is_empty() && p.asked.is_empty() {
+            let p = self.pending_blocks.remove(path).expect("present above");
+            self.assemble(path, &p.map)?;
+        }
+        Ok(self.ask_blocks())
     }
 
     /// Reconciliation is settled; start asking for what this side lacks.
@@ -913,6 +1181,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
             if self.ignored(path) {
                 continue;
             }
+            // And for a name that would land outside the folder, or in the
+            // engine's own directory: not asked for, and refused if sent.
+            if !crate::walk::is_safe_rel(path) {
+                continue;
+            }
             self.need.insert(path.clone(), *hash);
             self.requested.insert(path.clone());
             paths.push(path.clone());
@@ -925,7 +1198,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 // for: the deletions among it are judged and applied now, as
                 // one whole. See `apply_deletions` for why not sooner.
                 let deferred = std::mem::take(&mut self.deferred_deletions);
-                self.apply_deletions(&deferred)?;
+                self.apply_deletions(deferred)?;
                 let mut out = self.announce_hold();
                 out.extend(self.say_done());
                 return Ok(out);
@@ -947,8 +1220,18 @@ impl<'a, F: FileSystem> Session<'a, F> {
         let mut bundle = transfer::Bundle::default();
 
         for path in paths {
-            // The index knows the size and whether the path is deleted; asking
-            // the disk again would be a stat per file for something recorded.
+            // What is on the disk now is what will be sent, so the index is
+            // brought up to it first. Otherwise the history sent with the bytes
+            // is the history of whatever the index last saw: an edit made since
+            // travelled labelled as the version before it, and the peer filed
+            // it as a file of unknown origin — a conflict with the very edit
+            // that followed it. See [`Session::freshen`].
+            if crate::walk::is_safe_rel(path)
+                && !versions::is_regenerable(path)
+                && !self.ignored(path)
+            {
+                self.freshen(path)?;
+            }
             let Some(meta) = self.index.get(self.folder, path)? else {
                 // Never had it, or the tombstone has aged out. Nothing to say.
                 continue;
@@ -970,10 +1253,14 @@ impl<'a, F: FileSystem> Session<'a, F> {
 
             match route_for(meta.size) {
                 Route::Bundled => small.push(path.clone()),
-                Route::Blocks => match sender.block_map_of(path) {
-                    Ok(blocks) => out.push(Frame::BlockMap {
+                Route::Blocks => match sender.block_map_and_hash(path) {
+                    // Changed again since the look above: the history would
+                    // describe other bytes. The next session sends it.
+                    Ok((_, hash)) if self.device.is_some() && hash != meta.content_hash => {}
+                    Ok((blocks, hash)) => out.push(Frame::BlockMap {
                         path: path.clone(),
                         blocks,
+                        hash,
                         version,
                     }),
                     // Gone since reconciliation. Routine on a live folder, and
@@ -989,6 +1276,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
             let (files, taken, _vanished) = sender.bundle(&small[sent..], BUNDLE_TARGET)?;
             sent += taken;
             for (path, content) in files {
+                if self.device.is_some()
+                    && self.index.get(self.folder, &path)?.map(|m| m.content_hash)
+                        != Some(ContentHash::of(&content))
+                {
+                    continue;
+                }
                 let version = self.index.version_of(self.folder, &path)?;
                 bundle.files.push(transfer::BundledFile {
                     path,
@@ -1021,13 +1314,21 @@ impl<'a, F: FileSystem> Session<'a, F> {
         let mut writes: Vec<FileSpec> = Vec::new();
         let mut written_versions: Vec<(String, VersionVector)> = Vec::new();
         let mut deletions: Vec<(String, VersionVector)> = Vec::new();
+        let mut declared: Vec<(String, Intent)> = Vec::new();
 
         for file in bundle.files {
-            let their_hash = match &file.content {
-                Some(c) => *blake3::hash(c).as_bytes(),
-                None => TOMBSTONE_HASH,
+            // Never written, never deleted, whatever the peer says: a name
+            // outside the folder or inside the engine's own directory. See
+            // [`crate::walk::is_safe_rel`].
+            if !crate::walk::is_safe_rel(&file.path) {
+                self.stats.refused_incoming += 1;
+                continue;
+            }
+            let theirs = match &file.content {
+                Some(c) => Claim::Live(ContentHash::of(c)),
+                None => Claim::Deleted,
             };
-            let verdict = self.decide(&file.path, &their_hash, file.was.as_ref(), &file.version)?;
+            let verdict = self.decide(&file.path, theirs, file.was.as_ref(), &file.version)?;
             self.need.remove(&file.path);
 
             match verdict {
@@ -1041,6 +1342,14 @@ impl<'a, F: FileSystem> Session<'a, F> {
                         Some(content) => {
                             self.stats.files_received += 1;
                             self.stats.bytes_received += content.len() as u64;
+                            declared.push((
+                                file.path.clone(),
+                                Intent {
+                                    claim: theirs,
+                                    version: merged.clone(),
+                                    at_ns: crate::index::now_ns(),
+                                },
+                            ));
                             writes.push(FileSpec::new(file.path.clone(), content));
                             written_versions.push((file.path, merged));
                         }
@@ -1050,13 +1359,20 @@ impl<'a, F: FileSystem> Session<'a, F> {
             }
         }
 
+        // Durable before the bytes are, or it was never there to be found.
+        let pairs: Vec<(&str, Intent)> = declared
+            .iter()
+            .map(|(p, i)| (p.as_str(), i.clone()))
+            .collect();
+        self.declare_intents(&pairs)?;
+        drop(pairs);
         self.write_durably(&writes)?;
         self.record_versions(&written_versions)?;
         if self.local_done {
             // A straggler: asked for after this side's goodbye, when the whole
             // had already been judged and applied. Judged on its own, with
             // what went before it counted in.
-            self.apply_deletions(&deletions)
+            self.apply_deletions(deletions)
         } else {
             self.deferred_deletions.extend(deletions);
             Ok(())
@@ -1069,9 +1385,20 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// whole in memory. `finish` returning `false` means a block is still
     /// missing — nothing is written, the partial stays, and the next session
     /// picks up where this one stopped.
-    fn assemble(&mut self, path: &str, map: &[Hash]) -> Result<()> {
-        let incoming = self.incoming.remove(path);
-        if incoming.as_ref().is_some_and(|i| i.quarantine) {
+    fn assemble(&mut self, path: &str, map: &[transfer::BlockHash]) -> Result<()> {
+        let Some(incoming) = self.incoming.remove(path) else {
+            // Nothing decided to take this file, so nothing is written.
+            self.need.remove(path);
+            return Ok(());
+        };
+        if !self.still_as_decided(path)? {
+            // Edited here while the blocks were on their way. Nothing is
+            // written; the staged blocks stay for the next session, which
+            // decides again with the edit in view.
+            self.need.remove(path);
+            return Ok(());
+        }
+        if incoming.quarantine {
             self.quarantine(path)?;
         }
 
@@ -1080,18 +1407,19 @@ impl<'a, F: FileSystem> Session<'a, F> {
         if receiver.finish(path, map, &applier)? {
             self.stats.files_received += 1;
             self.stats.bytes_received += self.size_on_disk(path);
-            // The content hash is what reconciliation said the peer holds, and
+            // The content hash the peer read in the same pass as the map, and
             // `finish` verified every block against exactly that map — so there
             // is nothing to recompute by re-reading the file.
-            let hash = self
-                .need
-                .get(path)
-                .copied()
-                .unwrap_or_else(|| whole_hash(map));
-            self.record(&[(path.to_string(), hash)])?;
-            if let Some(i) = incoming {
-                self.index_version(path, &i.version)?;
-            }
+            //
+            // Not what reconciliation said the peer holds. That was true when
+            // the summaries were exchanged, and the file can have changed since
+            // — or been a tombstone then, whose all-zero sentinel recorded
+            // against live bytes made a row that reconciled as zeros for ever:
+            // 297 identical files re-fetched every session. Nor a hash of the
+            // block hashes, which is no content hash at all and never matched
+            // the peer's.
+            self.record(&[(path.to_string(), incoming.hash)])?;
+            self.index_version(path, &incoming.version)?;
         }
         self.need.remove(path);
         Ok(())
@@ -1105,8 +1433,8 @@ impl<'a, F: FileSystem> Session<'a, F> {
     fn decide(
         &mut self,
         path: &str,
-        their_hash: &Hash,
-        their_was: Option<&Hash>,
+        theirs: Claim,
+        their_was: Option<&ContentHash>,
         their_version: &VersionVector,
     ) -> Result<Verdict> {
         // A machine-generated cache never crosses, whatever a peer offers.
@@ -1127,6 +1455,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
         if self.ignored(path) {
             return Ok(Verdict::Skip);
         }
+        self.freshen(path)?;
         let Some(meta) = self.index.get(self.folder, path)? else {
             // Nothing recorded here at all, so nothing to disagree with.
             return Ok(Verdict::Take {
@@ -1134,21 +1463,21 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 quarantine: false,
             });
         };
-        let our_hash = if meta.is_deleted() {
-            TOMBSTONE_HASH
-        } else {
-            meta.content_hash
-        };
+        let ours = meta.claim();
         let our_version = self.index.version_of(self.folder, path)?;
 
         Ok(
-            match versions::resolve((&our_version, &our_hash), (their_version, their_hash)) {
+            match versions::resolve((&our_version, &ours), (their_version, &theirs)) {
                 Resolution::Unchanged | Resolution::KeepOurs => Verdict::Skip,
                 Resolution::TakeTheirs => Verdict::Take {
                     merged: their_version.clone(),
                     quarantine: false,
                 },
                 Resolution::SameContent(merged) => Verdict::Keep(merged),
+                Resolution::Descends(merged) => Verdict::Take {
+                    merged,
+                    quarantine: false,
+                },
                 Resolution::Conflict { winner, merged } => {
                     // A deletion that names the exact bytes it removed is
                     // decidable without trusting either history — and the
@@ -1158,9 +1487,20 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     // re-copies) never applies another deletion: content
                     // always wins the tiebreak, so every delete loses its
                     // race and the file resurrects on the deleting side.
-                    if *their_hash == TOMBSTONE_HASH
+                    //
+                    // Unless what we hold came back after a deletion here. The
+                    // same bytes deleted there and deleted here, then put back
+                    // here — from the trash, by a `git checkout`, by moving in
+                    // a copy — is made after a deletion and concurrent with
+                    // theirs, and the rule above sent it straight to the
+                    // trash. The fuzzer found it twice. A revival is recorded
+                    // as its own parent, which no edit ever is: an edit that
+                    // leaves the bytes as they were is not recorded at all.
+                    let restored_here = our_version.parent() == Some(&meta.content_hash);
+                    if theirs.is_deleted()
                         && !meta.is_deleted()
                         && their_was == Some(&meta.content_hash)
+                        && !restored_here
                     {
                         // They deleted exactly what we hold: not an edit race,
                         // just a deletion we should honour.
@@ -1169,7 +1509,15 @@ impl<'a, F: FileSystem> Session<'a, F> {
                             quarantine: false,
                         });
                     }
-                    if meta.is_deleted() && *their_hash == meta.content_hash {
+                    // The same restoration seen from the other side: they put
+                    // back the bytes we deleted, after deleting them there.
+                    let restored_there = theirs
+                        .content()
+                        .is_some_and(|h| their_version.parent() == Some(&h));
+                    if meta.is_deleted()
+                        && theirs.content() == Some(meta.content_hash)
+                        && !restored_there
+                    {
                         // They offer the very bytes we deleted. Our deletion
                         // stands; recording the merged history is what stops
                         // them offering again.
@@ -1184,7 +1532,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     // into "22 560 conflicts" on a 22k-file folder — technically
                     // defensible, humanly meaningless, and it buried the number
                     // that matters: real concurrent edits.
-                    let revival = our_hash == TOMBSTONE_HASH || *their_hash == TOMBSTONE_HASH;
+                    let revival = ours.is_deleted() || theirs.is_deleted();
                     if !revival {
                         self.stats.conflicts += 1;
                         // Recorded here rather than where the copy is moved:
@@ -1198,23 +1546,65 @@ impl<'a, F: FileSystem> Session<'a, F> {
                                 we_kept,
                                 set_aside: (!we_kept && !meta.is_deleted())
                                     .then(|| versions::quarantine_rel(path, &meta.content_hash)),
+                                ours,
+                                theirs,
                             });
                         }
                     }
+                    // Only the losing side records anything.
+                    //
+                    // The winner used to record the merged history at once.
+                    // But the loser's copy is set aside by the loser, when its
+                    // own session reaches the file — and a session cut off in
+                    // between (a stall, a restart, the Mac going to sleep) left
+                    // the winner holding a history that contained the loser's
+                    // edit. Next time that history read as simply *newer*, the
+                    // loser took the winner's bytes as a plain update, and its
+                    // own version was overwritten with no copy kept. Found by
+                    // the convergence fuzzer cutting sessions short.
+                    //
+                    // So the winner leaves its row alone, and the conflict
+                    // stays visible for as long as the loser has not acted on
+                    // it. The loser adopts the winner's history rather than the
+                    // merge, so both end with the same bytes *and* the same
+                    // vector. Merging kept an entry the winner never learns —
+                    // recon compares bytes, and the bytes now agree — and that
+                    // entry made the winner's later deletion of these bytes,
+                    // or its edit after one, look concurrent, so a stale copy
+                    // came back or beat the newer file. Measured on the fuzzer
+                    // against the alternative (the merge only when the loser
+                    // was a deletion): fewer anomalies, and none of either
+                    // kind loses bytes.
                     match winner {
                         // Their copy is the one that stays. Ours is set aside
                         // first — never deleted, and never inside the folder.
                         Side::Theirs => Verdict::Take {
-                            merged,
+                            merged: {
+                                // Their parent, unless it is the mark of a
+                                // revival — their bytes as their own parent.
+                                // That records a deletion and a comeback over
+                                // *there*; carried here it read as one of ours,
+                                // and their next deletion of those very bytes
+                                // was refused as if it raced our restoration.
+                                let mut m = their_version.clone();
+                                m.set_parent(
+                                    their_version
+                                        .parent()
+                                        .copied()
+                                        .filter(|p| Some(*p) != theirs.content()),
+                                );
+                                m
+                            },
                             // A tombstone has no bytes to set aside.
                             quarantine: !meta.is_deleted(),
                         },
-                        // Ours stays. **Their** losing copy is quarantined by
-                        // them, on their machine — which is why nothing has to
-                        // be fetched here just to be thrown away. Both sides run
-                        // the same rule and pick the same winner, so both end up
-                        // with the same file and each keeps its own loser.
-                        Side::Ours => Verdict::Keep(merged),
+                        // Ours stays, untouched. **Their** losing copy is
+                        // quarantined by them, on their machine — which is why
+                        // nothing has to be fetched here just to be thrown
+                        // away. Both sides run the same rule and pick the same
+                        // winner, so both end up with the same file and each
+                        // keeps its own loser.
+                        Side::Ours => Verdict::Skip,
                     }
                 }
             },
@@ -1230,35 +1620,30 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// that as what makes conflict handling feel like a mess rather than a
     /// safety net.
     ///
-    /// Copied a block at a time, so a large loser costs a block of memory.
+    /// Copied a chunk at a time, so a large loser costs a chunk of memory, and
+    /// durably, because the winner replaces the loser under the same name as
+    /// soon as this returns. The copy used to go through the unflushed writes
+    /// partial transfers use, and a power cut after the winner's rename had
+    /// landed could take the only copy of the losing version with it.
     fn quarantine(&mut self, path: &str) -> Result<()> {
         let source = crate::walk::full_path(&self.root, path);
-        let meta = match self.fs.metadata(&source) {
-            Ok(m) => m,
-            // Nothing on disk to preserve.
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let hash = self
+        let hash = match self
             .index
             .get(self.folder, path)?
-            .map(|m| m.content_hash)
-            .unwrap_or(TOMBSTONE_HASH);
+            .filter(|m| !m.is_deleted())
+        {
+            Some(m) => m.content_hash,
+            None => match self.hash_on_disk(&source)? {
+                Some(h) => h,
+                // Nothing on disk to preserve.
+                None => return Ok(()),
+            },
+        };
         let dest = versions::quarantine_path(&self.root, path, &hash);
-        if let Some(parent) = dest.parent() {
-            self.fs.create_dir_all(parent)?;
+        // `false`: nothing on disk to preserve.
+        if crate::fs::copy_durably(self.fs, &source, &dest)? {
+            self.stats.quarantined += 1;
         }
-
-        let mut offset = 0u64;
-        while offset < meta.len {
-            let chunk = self.fs.read_at(&source, offset, transfer::BLOCK)?;
-            if chunk.is_empty() {
-                break;
-            }
-            self.fs.write_at(&dest, offset, &chunk)?;
-            offset += chunk.len() as u64;
-        }
-        self.stats.quarantined += 1;
         Ok(())
     }
 
@@ -1285,35 +1670,110 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// one moment the whole of what the peer wants gone is known.
     ///
     /// **The trash second.** A deleted file is recoverable for thirty days.
-    fn apply_deletions(&mut self, deletions: &[(String, VersionVector)]) -> Result<()> {
+    ///
+    /// **A person's approval is by name.** Deletions in the batch someone
+    /// read and approved are not judged again; everything else is judged as
+    /// though no approval existed. An approval that was a count let through
+    /// whatever the peer asked for next, up to that number, and the files it
+    /// named need not have been the ones on the screen.
+    fn apply_deletions(&mut self, deletions: Vec<(String, VersionVector)>) -> Result<()> {
         if deletions.is_empty() {
             return Ok(());
         }
-        // Counted with whatever this session already applied — a straggler
-        // after the goodbye is judged as part of the same sync, not on its
-        // own — and refused outright once anything has been refused.
-        let verdict = match &self.held {
-            Some(reason) => GuardVerdict::Hold {
-                reason: reason.clone(),
-            },
-            None => {
-                let total = self.index.count(self.folder)?;
-                let attempted = self.stats.deletions_applied + deletions.len() as u64;
-                self.guard.check(attempted, total)
+        // Decided when each deletion arrived, applied now, at the end of the
+        // session — and the disk can have moved on in between. A file put at
+        // the path meanwhile, a folder moved onto it, is not the file the
+        // deletion was decided about, and it went to the trash in its place.
+        // The fuzzer found it by moving a directory mid-session. Left for the
+        // next session, which decides again with the new file in view.
+        let mut current = Vec::with_capacity(deletions.len());
+        for (path, version) in deletions {
+            if self.still_as_decided(&path)? {
+                current.push((path, version));
             }
-        };
-        if let GuardVerdict::Hold { reason } = verdict {
-            self.stats.deletions_held += deletions.len() as u64;
-            self.held = Some(reason);
+        }
+        let deletions = current;
+        let (mut apply, unasked): (Vec<_>, Vec<_>) = deletions
+            .into_iter()
+            .partition(|(p, _)| self.approved.as_ref().is_some_and(|a| a.contains(p)));
+        let approved_now = apply.len() as u64;
+
+        // Only what would leave the disk is a deletion here. A tombstone for a
+        // path this machine never held — a file the peer created and deleted
+        // between two syncs, a whole `node_modules` reinstalled in the
+        // meantime — removes nothing; applying it records the tombstone and
+        // stops the same path being offered again. Counted by the guard, those
+        // made a batch of fifteen real deletions look like eleven thousand,
+        // held it on every sync for good, and showed a person a list of files
+        // that were not there. Measured live: 11 132 of 11 147.
+        let (real, moot): (Vec<_>, Vec<_>) = unasked
+            .into_iter()
+            .partition(|(p, _)| self.fs.exists(&crate::walk::full_path(&self.root, p)));
+        apply.extend(moot);
+
+        if !real.is_empty() {
+            // Counted with whatever this session already removed unasked — a
+            // straggler after the goodbye is judged as part of the same sync,
+            // not on its own — and refused outright once anything has been
+            // refused.
+            let verdict = match &self.held {
+                Some(reason) => GuardVerdict::Hold {
+                    reason: reason.clone(),
+                },
+                None => {
+                    // Against what the folder will hold once the approved
+                    // batch is gone. Counting the approved files in the
+                    // denominator would let approving one half of a folder
+                    // make deleting the other half look like a small share.
+                    let total = self.index.count(self.folder)?.saturating_sub(approved_now);
+                    let attempted = self.unasked_removed + real.len() as u64;
+                    self.guard.check(attempted, total)
+                }
+            };
+            match verdict {
+                GuardVerdict::Hold { reason } => {
+                    self.stats.deletions_held += real.len() as u64;
+                    self.held_paths.extend(real.into_iter().map(|(p, _)| p));
+                    self.held = Some(reason);
+                }
+                GuardVerdict::Proceed => apply.extend(real),
+            }
+        }
+        if apply.is_empty() {
             return Ok(());
         }
+
+        // Declared before anything leaves the disk, and in its own commit —
+        // redb takes one writer, so this cannot share the batch below. A
+        // deletion interrupted between the removal and its tombstone is
+        // otherwise indistinguishable, on the next scan, from someone here
+        // deleting the file by hand.
+        //
+        // After the guard, not before: writing intents for deletions the guard
+        // then refuses would leave rows for files that are still there.
+        let now = crate::index::now_ns();
+        let intents: Vec<(&str, Intent)> = apply
+            .iter()
+            .filter(|(p, _)| !self.ignored(p))
+            .map(|(p, v)| {
+                (
+                    p.as_str(),
+                    Intent {
+                        claim: Claim::Deleted,
+                        version: v.clone(),
+                        at_ns: now,
+                    },
+                )
+            })
+            .collect();
+        self.declare_intents(&intents)?;
+        drop(intents);
 
         let trash = Trash::new(&self.root);
         let mut ing = self.index.ingest()?;
         let generation = self.index.current_generation(self.folder)?;
-        let now = crate::index::now_ns();
 
-        for (path, version) in deletions {
+        for (path, version) in &apply {
             // A peer that tombstoned an ignored path — an older build, or one
             // scanned before the rule landed — must not reach into ours: the
             // whole point of ignoring `.git/` is that no machine edits it on
@@ -1323,17 +1783,34 @@ impl<'a, F: FileSystem> Session<'a, F> {
             }
             // Remembered before it goes: a tombstone that knows the bytes it
             // removed can defend the deletion against a divergent history.
-            let was = ing
-                .get(self.folder, path)?
-                .map(|m| m.content_hash)
-                .unwrap_or(TOMBSTONE_HASH);
-            trash.put(self.fs, &self.root, path)?;
+            let full = crate::walk::full_path(&self.root, path);
+            let was = match ing.get(self.folder, path)?.filter(|m| !m.is_deleted()) {
+                Some(m) => m.content_hash,
+                None => self
+                    .hash_on_disk(&full)?
+                    // Not known, and the tombstone says so: all zeros match
+                    // no bytes, and nothing reads them as content.
+                    .unwrap_or(ContentHash::from_stored([0u8; 32])),
+            };
+            let removed = trash.put(self.fs, &self.root, path)?;
             let applier = Applier::flat(self.fs, self.root.clone(), 1);
             applier.delete_batch(std::slice::from_ref(path))?;
             // Durable removal first, tombstone second — the same ordering as
             // every other write here, and for the same reason.
             ing.tombstone(self.folder, path, now, generation, was, version)?;
-            self.stats.deletions_applied += 1;
+            ing.clear_intents_many(self.folder, &[path.as_str()])?;
+            let approved = self.approved.as_ref().is_some_and(|a| a.contains(path));
+            if approved {
+                self.approved_applied += 1;
+            }
+            // Counted as a deletion only when a file actually went to the
+            // trash; recording a tombstone for nothing is not one.
+            if removed {
+                self.stats.deletions_applied += 1;
+                if !approved {
+                    self.unasked_removed += 1;
+                }
+            }
         }
         ing.commit()?;
         Ok(())
@@ -1344,16 +1821,135 @@ impl<'a, F: FileSystem> Session<'a, F> {
     ///
     /// The hold happens on the machine whose files would go; the person who
     /// pressed the button is at the other one, and until this crossed the wire
-    /// their panel could only say the folders still differed.
+    /// their panel could only say the folders still differed. Now it can say
+    /// which files, too — the ones that person deleted and will recognise.
     fn announce_hold(&mut self) -> Vec<Frame> {
         if self.stats.deletions_held <= self.announced_held {
             return Vec::new();
         }
         self.announced_held = self.stats.deletions_held;
+        let mut paths = self.held_paths.clone();
+        paths.sort_unstable();
+        if paths.len() > HELD_PATHS_SENT {
+            let n = paths.len();
+            paths = (0..HELD_PATHS_SENT)
+                .map(|i| std::mem::take(&mut paths[i * n / HELD_PATHS_SENT]))
+                .collect();
+        }
         vec![Frame::Held {
             deletions: self.stats.deletions_held,
             reason: self.held.clone().unwrap_or_default(),
+            paths,
         }]
+    }
+
+    /// Makes the index tell the truth about one path before anything is
+    /// decided about it.
+    ///
+    /// Every decision weighs the peer's version against what the index says
+    /// this side holds, and the index is only as fresh as the last time the
+    /// change feed was read — up to a minute on a busy Mac. A file edited in
+    /// that gap still looked like the old version, the peer's newer copy
+    /// "won" by history, and the edit was overwritten with no conflict copy:
+    /// the one loss this engine exists to prevent, found by the convergence
+    /// fuzzer the day it was written. So the disk is asked first: a stat, and
+    /// a hash only when the stat has moved. An edit, deletion or creation the
+    /// index has not seen is recorded exactly as the change feed would record
+    /// it — same scanner, same rules for receives and first sightings — and
+    /// the decision is then a real one, conflict and quarantine included.
+    fn freshen(&self, path: &str) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let full = crate::walk::full_path(&self.root, path);
+        let row = self
+            .index
+            .get(self.folder, path)?
+            .filter(|m| !m.is_deleted());
+        let stat = match self.fs.metadata(&full) {
+            Ok(m) if !m.is_dir => Some(m),
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(e.into()),
+        };
+        let scanner = crate::scanner::Scanner::new(self.index, self.folder).device(device);
+        match (row, stat) {
+            (None, None) => Ok(()),
+            (Some(_), None) => {
+                scanner.apply_changes(std::iter::empty(), &[path.to_string()], |_| {
+                    Err(std::io::ErrorKind::NotFound.into())
+                })?;
+                Ok(())
+            }
+            (row, Some(st)) => {
+                if row.is_some_and(|m| m.looks_unchanged(st.len, st.mtime_ns, st.file_id)) {
+                    return Ok(());
+                }
+                let Some(hash) = self.hash_on_disk(&full)? else {
+                    return Ok(());
+                };
+                if row.is_some_and(|m| m.content_hash == hash) {
+                    return Ok(());
+                }
+                let entry = crate::scanner::ScanEntry {
+                    path: path.to_string(),
+                    size: st.len,
+                    mtime_ns: st.mtime_ns,
+                    file_id: st.file_id,
+                };
+                scanner.apply_changes(std::iter::once(entry), &[], |_| Ok(hash))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the disk still holds what the index says, for a path about to
+    /// be overwritten. [`Session::freshen`] made them agree when the decision
+    /// was taken; a large file can take minutes to arrive, and an edit made in
+    /// the meantime is not something the decision knew about.
+    fn still_as_decided(&self, path: &str) -> Result<bool> {
+        if self.device.is_none() {
+            return Ok(true);
+        }
+        let full = crate::walk::full_path(&self.root, path);
+        let row = self
+            .index
+            .get(self.folder, path)?
+            .filter(|m| !m.is_deleted());
+        let stat = match self.fs.metadata(&full) {
+            Ok(m) if !m.is_dir => Some(m),
+            Ok(_) => return Ok(false),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(match (row, stat) {
+            (None, None) => true,
+            (Some(m), Some(st)) => {
+                m.looks_unchanged(st.len, st.mtime_ns, st.file_id)
+                    || self.hash_on_disk(&full)? == Some(m.content_hash)
+            }
+            _ => false,
+        })
+    }
+
+    /// The content hash of a file, read a block at a time through the
+    /// session's filesystem. `None` when it has gone.
+    fn hash_on_disk(&self, full: &std::path::Path) -> Result<Option<ContentHash>> {
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0u64;
+        loop {
+            let buf = match self.fs.read_at(full, offset, transfer::BLOCK) {
+                Ok(b) => b,
+                Err(e) if e.is_not_found() => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if buf.is_empty() {
+                break;
+            }
+            offset += buf.len() as u64;
+            hasher.update(&buf);
+        }
+        Ok(Some(ContentHash::finish(&hasher)))
     }
 
     fn index_version(&self, path: &str, vv: &VersionVector) -> Result<()> {
@@ -1368,6 +1964,26 @@ impl<'a, F: FileSystem> Session<'a, F> {
         let pairs: Vec<(&str, VersionVector)> =
             items.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
         ing.put_versions_many(self.folder, &pairs)?;
+        // The receive is complete the moment its history is recorded, so the
+        // intent has nothing left to protect. Cleared in the same transaction
+        // that completes it.
+        let paths: Vec<&str> = items.iter().map(|(p, _)| p.as_str()).collect();
+        ing.clear_intents_many(self.folder, &paths)?;
+        ing.commit()?;
+        Ok(())
+    }
+
+    /// Writes down what is about to be applied, before applying it.
+    ///
+    /// Its own commit, deliberately: an intent that is not durable before the
+    /// bytes are is an intent the recovery will not find. See
+    /// [`crate::index::Intent`] for what it is protecting against.
+    fn declare_intents(&self, items: &[(&str, Intent)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut ing = self.index.ingest()?;
+        ing.put_intents_many(self.folder, items)?;
         ing.commit()?;
         Ok(())
     }
@@ -1381,9 +1997,9 @@ impl<'a, F: FileSystem> Session<'a, F> {
         let applier = Applier::flat(self.fs, self.root.clone(), specs.len().max(1));
         applier.write_batch(specs)?;
 
-        let entries: Vec<(String, Hash)> = specs
+        let entries: Vec<(String, ContentHash)> = specs
             .iter()
-            .map(|s| (s.name.clone(), *blake3::hash(&s.content).as_bytes()))
+            .map(|s| (s.name.clone(), ContentHash::of(&s.content)))
             .collect();
         self.record(&entries)
     }
@@ -1394,7 +2010,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// which makes the next scan see a moved stat tuple and rehash every file
     /// the session received — the exact rescan the scanner's whole design exists
     /// to avoid.
-    fn record(&self, entries: &[(String, Hash)]) -> Result<()> {
+    fn record(&self, entries: &[(String, ContentHash)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -1642,20 +2258,6 @@ fn split_listing(l: recon::Listing, max: usize) -> Vec<recon::Listing> {
         }
     }
     out
-}
-
-/// A stand-in whole-file hash derived from a block map.
-///
-/// Only reached when a block map arrives for a path reconciliation did not name
-/// — a duplicate frame, or a peer volunteering something. Deriving it from the
-/// map beats re-reading the file, and it is stable across peers because the map
-/// is.
-fn whole_hash(map: &[Hash]) -> Hash {
-    let mut h = blake3::Hasher::new();
-    for block in map {
-        h.update(block);
-    }
-    *h.finalize().as_bytes()
 }
 
 /// Convenience for a session's view of what still differs.

@@ -15,6 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use syncapp_core::index::{FolderId, Index};
 
 mod daemon;
+mod held;
 mod pair;
 mod panel;
 mod ping;

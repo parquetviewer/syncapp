@@ -409,6 +409,24 @@ impl FileSystem for SimFs {
         Ok(())
     }
 
+    fn set_len(&self, path: &Path, len: u64) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.step()?;
+        let Some(id) = s.live.get(path).copied() else {
+            return Err(Error::NotFound(path.display().to_string()));
+        };
+        // Pending until a flush, like the writes it trims.
+        let mut content = s
+            .pending
+            .get(&id)
+            .or_else(|| s.durable.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        content.resize(len as usize, 0);
+        s.pending.insert(id, content);
+        Ok(())
+    }
+
     fn metadata(&self, path: &Path) -> Result<Meta> {
         let mut s = self.state.lock().unwrap();
         s.step()?;

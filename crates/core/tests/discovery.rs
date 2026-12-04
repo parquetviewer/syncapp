@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use syncapp_core::identity::Identity;
-use syncapp_core::net::discovery::Discovery;
+use syncapp_core::net::discovery::{Discovery, moved_to};
 
 #[test]
 fn advertising_starts_and_stops_cleanly() {
@@ -53,4 +53,37 @@ fn two_nodes_find_each_other() {
          here this will be a false failure, but silence has already hidden one \
          real bug"
     );
+}
+
+fn at(s: &str) -> std::net::SocketAddr {
+    s.parse().unwrap()
+}
+
+/// The Mac this was written for: DHCP gave it the next address, the panel kept
+/// dialling the old one, and it was also announcing its VPN tunnel.
+#[test]
+fn a_typed_address_follows_the_peer_within_its_subnet() {
+    let typed = at("192.168.1.5:22335");
+    let announced = [at("10.8.0.1:22335"), at("192.168.1.6:22335")];
+    assert_eq!(moved_to(typed, &announced), Some(at("192.168.1.6:22335")));
+}
+
+#[test]
+fn nothing_else_a_peer_announces_moves_a_typed_address() {
+    let typed = at("192.168.1.5:22335");
+    // Still announcing the address that was typed: it has not moved.
+    assert_eq!(moved_to(typed, &[typed]), None);
+    // Its tunnel, which this machine cannot route to.
+    assert_eq!(moved_to(typed, &[at("10.8.0.1:22335")]), None);
+    // The machine's other daemon, or a `syncapp pair` run left in the cache.
+    assert_eq!(moved_to(typed, &[at("192.168.1.6:22336")]), None);
+    assert_eq!(moved_to(typed, &[at("[fe80::1]:22335")]), None);
+    assert_eq!(moved_to(typed, &[]), None);
+}
+
+#[test]
+fn the_choice_does_not_depend_on_announcement_order() {
+    let typed = at("192.168.1.5:22335");
+    let (a, b) = (at("192.168.1.6:22335"), at("192.168.1.7:22335"));
+    assert_eq!(moved_to(typed, &[a, b]), moved_to(typed, &[b, a]));
 }

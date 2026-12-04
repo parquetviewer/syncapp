@@ -22,7 +22,7 @@
 //! **Deletions are found by generation, not by diffing.** See
 //! [`crate::index::Index::sweep_stale`].
 
-use crate::index::{FileId, FileMeta, FolderId, Hash, Index, Ingest, Result};
+use crate::index::{ContentHash, FileId, FileMeta, FolderId, Index, Ingest, Result};
 use crate::net::PeerId;
 use crate::versions::VersionVector;
 
@@ -59,6 +59,11 @@ pub struct ScanStats {
     /// most [`ScanStats::hashed`]; the gap is files that were touched without
     /// changing, and files seen for the first time.
     pub edited: u64,
+    /// Interrupted receives finished rather than mistaken for local edits — the
+    /// bytes on disk matched a hash a session had declared before writing them,
+    /// so the peer's history was adopted and nothing was bumped. Normally zero;
+    /// a non-zero count means a receive was killed part-way.
+    pub adopted: u64,
     pub bytes_hashed: u64,
 }
 
@@ -83,6 +88,9 @@ struct Prepared {
     /// Histories, one per entry, read alongside the metas so the write side does
     /// not need a second pass over the index.
     histories: Vec<VersionVector>,
+    /// What a session said it was about to write here, if anything. Read only
+    /// when the folder has any at all — see [`IndexSide::intents_present`].
+    intents: Vec<Option<crate::index::Intent>>,
     needs: Vec<usize>,
 }
 
@@ -90,17 +98,18 @@ struct Prepared {
 ///
 /// Returns one slot per entry: `None` where the index was trusted and the file
 /// was never opened.
-fn hash_chunk<H>(p: &Prepared, hash: &H) -> Vec<Option<std::io::Result<Hash>>>
+fn hash_chunk<H>(p: &Prepared, hash: &H) -> Vec<Option<std::io::Result<ContentHash>>>
 where
-    H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+    H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
 {
     use rayon::prelude::*;
-    let done: Vec<(usize, std::io::Result<Hash>)> = p
+    let done: Vec<(usize, std::io::Result<ContentHash>)> = p
         .needs
         .par_iter()
         .map(|&i| (i, hash(&p.entries[i])))
         .collect();
-    let mut out: Vec<Option<std::io::Result<Hash>>> = (0..p.entries.len()).map(|_| None).collect();
+    let mut out: Vec<Option<std::io::Result<ContentHash>>> =
+        (0..p.entries.len()).map(|_| None).collect();
     for (i, r) in done {
         out[i] = Some(r);
     }
@@ -112,12 +121,12 @@ where
 fn run_pipeline<I, H>(side: &mut IndexSide<'_>, mut it: I, hash: &H, chunk: usize) -> Result<()>
 where
     I: Iterator<Item = ScanEntry> + Send,
-    H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+    H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
 {
     let mut cur = side.prepare(&mut it, chunk)?;
     // Hashed, not yet written. Held back one iteration so its write can overlap
     // the next chunk's hashing.
-    let mut ready: Option<(Prepared, Vec<Option<std::io::Result<Hash>>>)> = None;
+    let mut ready: Option<(Prepared, Vec<Option<std::io::Result<ContentHash>>>)> = None;
 
     while let Some(c) = cur.take() {
         let (hashes, next) = rayon::join(
@@ -152,6 +161,11 @@ struct IndexSide<'a> {
     generation: u64,
     batch: usize,
     staged: usize,
+    /// Whether the folder holds any write intent at all, asked once per scan.
+    /// False on every ordinary run, and then the per-path lookup never happens:
+    /// that lookup is the 22 µs-apiece cost the whole prepare/write split exists
+    /// to avoid.
+    intents_present: bool,
     st: ScanStats,
 }
 
@@ -205,6 +219,11 @@ impl IndexSide<'_> {
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         let priors = self.ing().get_many(self.folder, &paths)?;
         let histories = self.ing().get_versions_many(self.folder, &paths)?;
+        let intents = if self.intents_present {
+            self.ing().get_intents_many(self.folder, &paths)?
+        } else {
+            vec![None; entries.len()]
+        };
         drop(paths);
         let needs: Vec<usize> = (0..entries.len())
             .filter(|&i| {
@@ -218,6 +237,7 @@ impl IndexSide<'_> {
             entries,
             priors,
             histories,
+            intents,
             needs,
         }))
     }
@@ -225,13 +245,14 @@ impl IndexSide<'_> {
     fn write(
         &mut self,
         p: &Prepared,
-        mut results: Vec<Option<std::io::Result<Hash>>>,
+        mut results: Vec<Option<std::io::Result<ContentHash>>>,
     ) -> Result<()> {
         self.st.seen += p.entries.len() as u64;
         // Collected and written through one set of table handles — see
         // Ingest::put_many.
         let mut batch: Vec<(&str, FileMeta)> = Vec::with_capacity(p.entries.len());
         let mut histories: Vec<(&str, VersionVector)> = Vec::new();
+        let mut cleared: Vec<&str> = Vec::new();
 
         for (i, e) in p.entries.iter().enumerate() {
             let (content_hash, version) = match results[i].take() {
@@ -244,43 +265,6 @@ impl IndexSide<'_> {
                 Some(Ok(h)) => {
                     self.st.hashed += 1;
                     self.st.bytes_hashed += e.size;
-
-                    // Two rules, and the second one is not obvious.
-                    //
-                    // The bump keys on the **content**, not the stat tuple. A
-                    // file whose mtime moved but whose bytes did not has not
-                    // been edited, and recording an edit would manufacture a
-                    // conflict out of a touch. It is also what stops a file this
-                    // peer just *received* from looking locally edited.
-                    //
-                    // A file seen for the **first time** is not an edit either,
-                    // and this one cost a test to find. Bumping on first sight
-                    // gives two peers holding the identical file two different
-                    // histories — and reconciliation never notices, because it
-                    // compares content and the content agrees. The histories sit
-                    // there looking concurrent until somebody makes a real edit,
-                    // and that edit is then reported as a conflict with a file
-                    // nobody touched. Nobody knows where a file came from the
-                    // first time it is seen, so the honest history is an empty
-                    // one.
-                    //
-                    // A file back at a tombstoned path is an edit whatever its
-                    // bytes. The tombstone remembers the hash it removed so a
-                    // peer can honour that deletion against exactly those
-                    // bytes — and a revival with the same bytes that did not
-                    // outrank the tombstone was honoured straight back into
-                    // the trash. Measured live: ten thousand files restored
-                    // on one machine, and that machine agreeing to delete them
-                    // all again on the other's echo of its own deletion,
-                    // stopped only by the guard.
-                    let changed =
-                        p.priors[i].is_some_and(|m| m.is_deleted() || m.content_hash != h);
-                    if changed {
-                        self.st.edited += 1;
-                        let mut vv = p.histories[i].clone();
-                        vv.bump(self.device);
-                        histories.push((e.path.as_str(), vv));
-                    }
                     (h, p.priors[i].map(|m| m.version + 1).unwrap_or(1))
                 }
                 Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -308,6 +292,84 @@ impl IndexSide<'_> {
                 }
             };
 
+            // Three rules, and only the first is obvious.
+            //
+            // **An interrupted receive is not local work.** A session declares
+            // what it is about to write before it writes it, so bytes on disk
+            // that hash to exactly what a peer said it was sending are that
+            // peer's, however the index still describes them. Finishing the
+            // receive — adopting the declared history — is the only reading
+            // that does not invent an edit nobody made. Without this, a daemon
+            // killed mid-write (`taskkill /F`, a power cut, an abandoned
+            // session) left a counter that nothing could ever rewrite and
+            // reconciliation could never see, until the peer's next real edit
+            // turned it into a coin-flip conflict. See [`crate::index::Intent`].
+            //
+            // Otherwise the bump keys on the **content**, not the stat tuple. A
+            // file whose mtime moved but whose bytes did not has not been
+            // edited, and recording an edit would manufacture a conflict out of
+            // a touch. It is also what stops a file this peer just *received*
+            // and recorded from looking locally edited.
+            //
+            // A file seen for the **first time** is not an edit either, and this
+            // one cost a test to find. Bumping on first sight gives two peers
+            // holding the identical file two different histories — and
+            // reconciliation never notices, because it compares content and the
+            // content agrees. The histories sit there looking concurrent until
+            // somebody makes a real edit, and that edit is then reported as a
+            // conflict with a file nobody touched. Nobody knows where a file
+            // came from the first time it is seen, so the honest history is an
+            // empty one.
+            //
+            // A file back at a tombstoned path is an edit whatever its bytes.
+            // The tombstone remembers the hash it removed so a peer can honour
+            // that deletion against exactly those bytes — and a revival with the
+            // same bytes that did not outrank the tombstone was honoured
+            // straight back into the trash. Measured live: ten thousand files
+            // restored on one machine, and that machine agreeing to delete them
+            // all again on the other's echo of its own deletion, stopped only by
+            // the guard.
+            //
+            // Keyed on the bound `content_hash` rather than inside the hashed
+            // arm, so the case where the hash was recorded but the history was
+            // not is settled without reading the file at all: `looks_unchanged`
+            // short-circuits, and the intent still matches.
+            let supplied = p.intents[i]
+                .as_ref()
+                .is_some_and(|it| it.claim == crate::index::Claim::Live(content_hash));
+            if supplied {
+                let it = p.intents[i].as_ref().expect("checked on the line above");
+                // Merge rather than replace: for a plain take ours is strictly
+                // older, so the merge *is* theirs, and for a conflict the peer
+                // resolved, the merged vector already contains ours.
+                let mut vv = p.histories[i].clone();
+                vv.merge(&it.version);
+                vv.set_parent(it.version.parent().copied());
+                histories.push((e.path.as_str(), vv));
+                cleared.push(e.path.as_str());
+                self.st.adopted += 1;
+            } else if let Some(prior) =
+                p.priors[i].filter(|m| m.is_deleted() || m.content_hash != content_hash)
+            {
+                self.st.edited += 1;
+                let mut vv = p.histories[i].clone();
+                vv.bump_over(self.device, &prior.content_hash);
+                // A file back at a tombstoned path was made from nothing either
+                // side holds — not from the bytes the tombstone remembers — so
+                // it stands as its own parent. Claiming the deleted bytes made
+                // it read as an edit of them, and a restoration of those bytes
+                // elsewhere lost to it with no conflict. Its own bytes are
+                // also what marks it as a revival: no edit is recorded that
+                // leaves the bytes as they were, so a parent equal to the
+                // content is only ever this. See `Session::decide`, where a
+                // revival is never taken for a stale copy of what the other
+                // side deleted.
+                if prior.is_deleted() {
+                    vv.set_parent(Some(content_hash));
+                }
+                histories.push((e.path.as_str(), vv));
+            }
+
             batch.push((
                 e.path.as_str(),
                 FileMeta {
@@ -328,6 +390,8 @@ impl IndexSide<'_> {
         let written = batch.len();
         self.ing_mut().put_many(folder, &batch)?;
         self.ing_mut().put_versions_many(folder, &histories)?;
+        // Same transaction as the rows they finished: both or neither.
+        self.ing_mut().clear_intents_many(folder, &cleared)?;
         self.staged += written;
 
         if self.staged >= self.batch {
@@ -435,7 +499,7 @@ impl<'a> Scanner<'a> {
         // The walk is pulled from the index half of the pipeline, which runs on
         // the other side of a `rayon::join`.
         I::IntoIter: Send,
-        H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+        H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
     {
         // Large enough to keep every core busy, small enough that two chunks in
         // flight are not themselves the memory problem the index exists to
@@ -490,7 +554,7 @@ impl<'a> Scanner<'a> {
     where
         I: IntoIterator<Item = ScanEntry>,
         I::IntoIter: Send,
-        H: Fn(&ScanEntry) -> std::io::Result<Hash> + Sync,
+        H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
     {
         const CHUNK: usize = 1024;
 
@@ -538,10 +602,26 @@ impl<'a> Scanner<'a> {
             if prior.is_deleted() {
                 continue; // already a tombstone; re-stamping would bump forever
             }
+            // The same rule as a write: a deletion this daemon carried out on a
+            // peer's instruction and did not live to record is not a local
+            // deletion, and bumping for it would invent a decision nobody made.
+            let intents = side.ing().get_intents_many(folder, &[path.as_str()])?;
+            let finishing = intents
+                .into_iter()
+                .next()
+                .flatten()
+                .filter(|it| it.claim.is_deleted());
             let mut vv = side.ing().get_version(folder, path)?;
-            vv.bump(device);
+            match &finishing {
+                Some(it) => vv.merge(&it.version),
+                None => vv.bump_over(device, &prior.content_hash),
+            }
             side.ing_mut()
                 .tombstone(folder, path, now, generation, prior.content_hash, &vv)?;
+            if finishing.is_some() {
+                side.ing_mut()
+                    .clear_intents_many(folder, &[path.as_str()])?;
+            }
             side.st.deleted += 1;
         }
 
@@ -568,6 +648,7 @@ impl<'a> Scanner<'a> {
             generation,
             batch: self.batch,
             staged: 0,
+            intents_present: self.index.has_intents(self.folder)?,
             st: ScanStats::default(),
         })
     }

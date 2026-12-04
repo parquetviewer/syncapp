@@ -533,15 +533,21 @@ fn an_approved_hold_is_applied_by_the_next_session_and_then_spent() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].peer, a.device);
     assert_eq!(held[0].deletions, 8);
+    let doomed: Vec<String> = (0..8).map(|i| format!("f{i:02}.txt")).collect();
+    assert_eq!(held[0].paths, doomed, "the batch should name its files");
     let told = ha
         .peer_totals(&b.device)
         .peer_held
         .expect("a was not told its deletions were held");
     assert_eq!(told.deletions, 8);
+    assert_eq!(
+        *told.paths, doomed,
+        "the side that deleted should hear which files"
+    );
     assert_eq!(hb.allowed_deletions(&a.device), None);
 
     // A person at b looks at the batch and says it is meant.
-    hb.allow_deletions(a.device, held[0].deletions);
+    assert_eq!(hb.allow_deletions(a.device, held[0].id), Some(8));
     assert_eq!(hb.allowed_deletions(&a.device), Some(8));
     ha.sync_with(&a.net, b.device).unwrap();
     run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
@@ -567,4 +573,155 @@ fn an_approved_hold_is_applied_by_the_next_session_and_then_spent() {
         "the approval survived the session that used it"
     );
     assert!(ha.idle() && hb.idle());
+}
+
+/// Thirty files on a and b, synced, and a brake that trips at five.
+fn held_pair(seed: u64) -> (SimNet, Peer, Peer, Vec<(String, Vec<u8>)>) {
+    let net = SimNet::new(seed);
+    let (a, b) = (peer("a", &net), peer("b", &net));
+    let files: Vec<(String, Vec<u8>)> = (0..30)
+        .map(|i| (format!("f{i:02}.txt"), format!("body {i}").into_bytes()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_slice()))
+        .collect();
+    put(&a.root, &refs);
+    reindex(&a);
+    reindex(&b);
+    (net, a, b, files)
+}
+
+/// An approval is of the files that were on the screen, not of a number.
+///
+/// It used to be a count — "the next session may delete up to eight" — and a
+/// batch that had meanwhile become eight *other* files went through on an
+/// answer given about the first eight. Here the person on a restores what
+/// they deleted and deletes a different eight before b's approval is used:
+/// same count, different files, and nobody at b has seen the second list.
+#[test]
+fn an_approval_lets_through_the_batch_that_was_shown_and_nothing_else() {
+    use syncapp_core::safety::DeletionGuard;
+
+    let fs = RealFs::new();
+    let (net, a, b, files) = held_pair(11);
+    let guard = DeletionGuard::new(5, 1.1);
+    let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root).deletion_guard(guard);
+    let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root).deletion_guard(guard);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    assert_eq!(names(&b.root).len(), 30, "the first sync did not converge");
+
+    for (name, _) in &files[..8] {
+        std::fs::remove_file(walk::full_path(&a.root, name)).unwrap();
+    }
+    reindex(&a);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    let shown = hb.drain_held();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+
+    // The batch changes under the approval: the eight come back, eight others go.
+    let back: Vec<(&str, &[u8])> = files[..8]
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_slice()))
+        .collect();
+    put(&a.root, &back);
+    for (name, _) in &files[10..18] {
+        std::fs::remove_file(walk::full_path(&a.root, name)).unwrap();
+    }
+    reindex(&a);
+    assert_eq!(hb.allow_deletions(a.device, shown[0].id), Some(8));
+
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+    assert_eq!(
+        names(&b.root).len(),
+        30,
+        "eight files nobody looked at went through on an approval of eight others"
+    );
+    let again = hb.drain_held();
+    assert_eq!(
+        again.len(),
+        1,
+        "the new batch should be asked about: {again:?}"
+    );
+    let expected: Vec<String> = files[10..18].iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(again[0].paths, expected);
+    assert_ne!(again[0].id, shown[0].id);
+    assert_eq!(
+        hb.allowed_deletions(&a.device),
+        None,
+        "an approval of a batch the peer no longer asks for should not linger"
+    );
+}
+
+/// An approval quotes the batch it is for; a batch no longer on offer — the
+/// list changed while it was on the screen — is not approved by default.
+#[test]
+fn an_approval_naming_a_batch_not_on_offer_is_refused() {
+    use syncapp_core::safety::DeletionGuard;
+
+    let fs = RealFs::new();
+    let (net, a, b, files) = held_pair(12);
+    let guard = DeletionGuard::new(5, 1.1);
+    let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root).deletion_guard(guard);
+    let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root).deletion_guard(guard);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+    for (name, _) in &files[..8] {
+        std::fs::remove_file(walk::full_path(&a.root, name)).unwrap();
+    }
+    reindex(&a);
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    let held = hb.drain_held();
+    assert_eq!(held.len(), 1);
+
+    assert_eq!(hb.allow_deletions(a.device, held[0].id ^ 1), None);
+    assert_eq!(hb.allow_deletions(b.device, held[0].id), None);
+    assert_eq!(hb.allowed_deletions(&a.device), None);
+
+    ha.sync_with(&a.net, b.device).unwrap();
+    run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+    assert_eq!(
+        names(&b.root).len(),
+        30,
+        "a refused approval deleted something"
+    );
+}
+
+/// The alarm for a conflict that keeps coming back: the same path, the same
+/// two versions, in two syncs running. A conflict that was settled and then
+/// met a new edit is a new pair and says nothing.
+#[test]
+fn only_the_same_pair_meeting_again_is_a_repeated_conflict() {
+    use syncapp_core::hub::repeated_conflicts;
+    use syncapp_core::index::{Claim, ContentHash};
+    use syncapp_core::session::ConflictNote;
+
+    let live = |n: u8| Claim::Live(ContentHash::from_stored([n; 32]));
+    let note = |path: &str, ours: Claim, theirs: Claim| ConflictNote {
+        path: path.to_string(),
+        we_kept: true,
+        set_aside: None,
+        ours,
+        theirs,
+    };
+    let before = vec![
+        note("meow/sql.py", live(1), live(2)),
+        note("a.txt", live(3), live(4)),
+    ];
+
+    let now = vec![note("meow/sql.py", live(1), live(2))];
+    assert_eq!(repeated_conflicts(&before, &now), vec!["meow/sql.py"]);
+
+    // Someone edited again: a different pair, a real conflict, no alarm.
+    let now = vec![note("meow/sql.py", live(1), live(5))];
+    assert!(repeated_conflicts(&before, &now).is_empty());
+
+    // Nothing before, nothing repeated.
+    assert!(repeated_conflicts(&[], &before).is_empty());
 }

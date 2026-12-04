@@ -7,7 +7,7 @@
 
 use std::sync::Mutex;
 
-use syncapp_core::index::{Hash, Index};
+use syncapp_core::index::{ContentHash, Index};
 use syncapp_core::scanner::{ScanEntry, Scanner};
 use syncapp_core::watcher::mem::MemWatcher;
 use syncapp_core::watcher::{Changes, Watcher};
@@ -33,12 +33,12 @@ impl Hasher {
     fn new() -> Self {
         Self(Mutex::new(Vec::new()))
     }
-    fn hash(&self, e: &ScanEntry) -> std::io::Result<Hash> {
+    fn hash(&self, e: &ScanEntry) -> std::io::Result<ContentHash> {
         self.0.lock().unwrap().push(e.path.clone());
         let mut h = [0u8; 32];
         h[0..8].copy_from_slice(&e.size.to_le_bytes());
         h[8..16].copy_from_slice(&e.mtime_ns.to_le_bytes());
-        Ok(h)
+        Ok(ContentHash::from_stored(h))
     }
     fn asked(&self) -> Vec<String> {
         let mut v = self.0.lock().unwrap().clone();
@@ -213,4 +213,173 @@ fn a_scripted_feed_drives_polls_in_order() {
 
     // Drained: a quiet poll is empty, not an error.
     assert!(w.poll().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The incremental path against real folders
+// ---------------------------------------------------------------------------
+//
+// What a feed reports for a rename or a move, applied to a folder where it
+// really happened. Both platform watchers used to skip directory events, so a
+// moved directory never reached the index under its new name and stayed live
+// under its old one; the journal also never looked at the directory a renamed
+// file had left. Measured on the Windows watcher: a directory moved and two
+// files renamed left the index claiming 37 files over a disk holding 35, and
+// the folder check called two equally stale indexes the same.
+
+mod real {
+    use std::path::Path;
+
+    use syncapp_core::index::Index;
+    use syncapp_core::net::PeerId;
+    use syncapp_core::scanner::Scanner;
+    use syncapp_core::walk;
+    use syncapp_core::watcher::Changes;
+
+    const FOLDER: u64 = 1;
+
+    fn device() -> PeerId {
+        PeerId::synthetic(7)
+    }
+
+    fn folder() -> (tempfile::TempDir, std::path::PathBuf, Index) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for (p, body) in [
+            ("chat/photos/1.jpg", "p1"),
+            ("chat/photos/2.jpg", "p2"),
+            ("chat/files/a.pdf", "fa"),
+            ("docs/a.txt", "doc a"),
+            ("docs/keep.txt", "keep"),
+            ("top.txt", "top"),
+        ] {
+            let full = walk::full_path(&root, p);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        let index = Index::open_default(&dir.path().join("index.redb")).unwrap();
+        Scanner::new(&index, FOLDER)
+            .device(device())
+            .scan(walk::walk(&root, 0), |e| walk::hash_file(&root, e))
+            .unwrap();
+        (dir, root, index)
+    }
+
+    fn live(index: &Index) -> Vec<String> {
+        let mut v: Vec<String> = index
+            .scan_prefix(FOLDER, "")
+            .unwrap()
+            .into_iter()
+            .filter(|(_, m)| !m.is_deleted())
+            .map(|(p, _)| p)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn on_disk(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = walk::walk(root, 0).map(|e| e.path).collect();
+        v.retain(|p| p != ".syncignore");
+        v.sort();
+        v
+    }
+
+    fn apply(changes: Changes, index: &Index, root: &Path) {
+        changes.apply(index, FOLDER, root, device()).unwrap();
+    }
+
+    /// The journal's shape of a renamed file: the file under its new name, and
+    /// the directory it was in, marked dirty because that is where the old
+    /// name has to be found missing.
+    #[test]
+    fn a_renamed_file_leaves_no_live_row_under_its_old_name() {
+        let (_d, root, index) = folder();
+        std::fs::rename(root.join("docs/a.txt"), root.join("docs/b.txt")).unwrap();
+
+        let mut c = Changes::default();
+        c.paths.insert("docs/b.txt".into());
+        c.dirs.insert("docs".into());
+        apply(c, &index, &root);
+
+        assert_eq!(live(&index), on_disk(&root));
+        assert!(
+            index
+                .get(FOLDER, "docs/a.txt")
+                .unwrap()
+                .unwrap()
+                .is_deleted()
+        );
+    }
+
+    /// The journal's shape of a moved directory: one record for the directory,
+    /// resolving to where it is now, and none for anything inside it.
+    #[test]
+    fn a_directory_moved_as_the_journal_reports_it_is_reindexed_where_it_went() {
+        let (_d, root, index) = folder();
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        std::fs::rename(root.join("chat"), root.join("old").join("chat")).unwrap();
+
+        let mut c = Changes::default();
+        c.trees.insert("old/chat".into());
+        c.dirs.insert(String::new());
+        c.dirs.insert("old".into());
+        apply(c, &index, &root);
+
+        assert_eq!(live(&index), on_disk(&root));
+        let old = index.get(FOLDER, "chat/photos/1.jpg").unwrap().unwrap();
+        assert!(old.is_deleted());
+        let new = index.get(FOLDER, "old/chat/photos/1.jpg").unwrap().unwrap();
+        assert!(!new.is_deleted());
+    }
+
+    /// FSEvents' shape of the same move: one event per name of the directory,
+    /// the old one no longer there.
+    #[test]
+    fn a_directory_moved_as_fsevents_reports_it_is_reindexed_where_it_went() {
+        let (_d, root, index) = folder();
+        std::fs::rename(root.join("chat"), root.join("talk")).unwrap();
+
+        let mut c = Changes::default();
+        c.trees.insert("chat".into());
+        c.trees.insert("talk".into());
+        apply(c, &index, &root);
+
+        assert_eq!(live(&index), on_disk(&root));
+        assert_eq!(index.count_tombstones(FOLDER).unwrap(), 3);
+    }
+
+    /// A tree moved somewhere the folder's rules ignore leaves the folder, as
+    /// far as syncing goes: the old paths are deletions and the new ones are
+    /// not indexed, which is what a full scan concludes too.
+    #[test]
+    fn a_directory_moved_into_an_ignored_place_is_not_walked() {
+        let (_d, root, index) = folder();
+        std::fs::write(root.join(".syncignore"), "parked/\n").unwrap();
+        std::fs::create_dir_all(root.join("parked")).unwrap();
+        std::fs::rename(root.join("chat"), root.join("parked").join("chat")).unwrap();
+
+        let mut c = Changes::default();
+        c.trees.insert("parked/chat".into());
+        c.dirs.insert(String::new());
+        apply(c, &index, &root);
+
+        let now = live(&index);
+        assert!(now.iter().all(|p| !p.starts_with("parked/")), "{now:?}");
+        assert!(now.iter().all(|p| !p.starts_with("chat/")), "{now:?}");
+    }
+
+    /// A deletion at the root is found through the root's own children, now
+    /// listed without reading every subtree beside them.
+    #[test]
+    fn a_file_deleted_at_the_root_is_found_through_the_dirty_root() {
+        let (_d, root, index) = folder();
+        std::fs::remove_file(root.join("top.txt")).unwrap();
+
+        let mut c = Changes::default();
+        c.dirs.insert(String::new());
+        apply(c, &index, &root);
+
+        assert_eq!(live(&index), on_disk(&root));
+        assert!(index.get(FOLDER, "top.txt").unwrap().unwrap().is_deleted());
+    }
 }

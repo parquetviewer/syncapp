@@ -42,6 +42,30 @@ pub fn peak_rss_bytes() -> Option<u64> {
     }
 }
 
+/// A folder-relative path as a single file name, for the engine's own
+/// directory: separators become `_`.
+///
+/// Bounded, because a file system bounds names — 255 bytes on APFS, 255
+/// UTF-16 units on NTFS — and a deep path of Cyrillic names flattened into one
+/// passes that easily, at two bytes a letter. Past the bound the name keeps its
+/// tail, which is the recognisable part, behind a short hash of the whole path
+/// so two long paths with the same ending stay apart. Before, such a name
+/// failed to create, and the trash refusing a file wedged every later deletion
+/// behind it: the same error, every session, for good.
+pub fn flat_name(rel: &str, max_bytes: usize) -> String {
+    let flat = rel.replace(['/', '\\'], "_");
+    if flat.len() <= max_bytes {
+        return flat;
+    }
+    let hash = blake3::hash(rel.as_bytes()).to_hex();
+    let keep = max_bytes.saturating_sub(9);
+    let mut start = flat.len() - keep;
+    while !flat.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}.{}", &hash[..8], &flat[start..])
+}
+
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     if n < 1024 {
@@ -93,5 +117,32 @@ impl Rng {
     #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next_u64() % n }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flat_name;
+
+    #[test]
+    fn a_short_path_flattens_unchanged() {
+        assert_eq!(flat_name("a/b/c.txt", 200), "a_b_c.txt");
+        assert_eq!(flat_name(r"a\b.txt", 200), "a_b.txt");
+    }
+
+    /// Cyrillic is two bytes a letter, so a path a person would call ordinary
+    /// passes the 255 bytes a file name may hold on APFS.
+    #[test]
+    fn a_long_path_keeps_its_tail_within_the_bound() {
+        let dir = "переписка_с_очень_длинным_названием_чата";
+        let long = format!("{dir}/{dir}/{dir}/{dir}/фото_2024-01-20_12-34-56.jpg");
+        assert!(long.len() > 255);
+        let name = flat_name(&long, 200);
+        assert!(name.len() <= 200, "{} bytes", name.len());
+        assert!(name.ends_with("фото_2024-01-20_12-34-56.jpg"), "{name}");
+
+        // Two long paths with the same ending stay apart.
+        let other = format!("другая/{long}");
+        assert_ne!(flat_name(&other, 200), name);
     }
 }

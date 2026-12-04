@@ -83,6 +83,9 @@ impl FileSystem for Watched {
     fn write_at(&self, p: &Path, o: u64, b: &[u8]) -> syncapp_core::fs::Result<()> {
         self.inner.write_at(p, o, b)
     }
+    fn set_len(&self, p: &Path, len: u64) -> syncapp_core::fs::Result<()> {
+        self.inner.set_len(p, len)
+    }
     fn metadata(&self, p: &Path) -> syncapp_core::fs::Result<Meta> {
         self.inner.metadata(p)
     }
@@ -471,6 +474,49 @@ fn a_stale_partial_is_not_mistaken_for_progress() {
         "stale staged blocks were counted as progress"
     );
     assert_eq!(receiver.staged_bytes("f.bin", &want).unwrap(), 0);
+}
+
+/// A partial staged for a longer version of the file, then finished for a
+/// shorter one.
+///
+/// The live case: a debug build rewrote a 336 MB .pdb as a 335 MB one while the
+/// old version was half across. Every block but the last matched; the last,
+/// read back from a partial that still ran on past the new end, came out a whole
+/// block long, never matched, and was fetched again every session for hours.
+#[test]
+fn a_partial_from_a_longer_version_is_cut_to_the_new_end() {
+    let (dir, fs) = scratch();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    fs.create_dir_all(&dst).unwrap();
+
+    let old = blob(1, BLOCK * 3);
+    seed(&fs, &src, &[("app.pdb", old.clone())]);
+    let receiver = Receiver::new(&fs, &dst);
+    receiver
+        .stage("app.pdb", &Sender::new(&fs, &src).blocks("app.pdb", &[0, 1, 2]).unwrap())
+        .unwrap();
+
+    // Rebuilt shorter: the same first two blocks, and a tail that is the start
+    // of the old third block — so only the length tells them apart.
+    let new = old[..BLOCK * 2 + 45_056].to_vec();
+    seed(&fs, &src, &[("app.pdb", new.clone())]);
+    let sender = Sender::new(&fs, &src);
+    let want = sender.block_map_of("app.pdb").unwrap();
+    let missing = receiver.missing_blocks("app.pdb", &want).unwrap();
+    assert_eq!(missing, vec![2], "only the new, shorter tail is needed");
+
+    receiver
+        .stage("app.pdb", &sender.blocks("app.pdb", &missing).unwrap())
+        .unwrap();
+    assert_eq!(receiver.missing_blocks("app.pdb", &want).unwrap(), vec![]);
+    assert!(
+        receiver
+            .finish("app.pdb", &want, &Applier::flat(&fs, &dst, 1))
+            .unwrap(),
+        "the tail that just arrived was not recognised"
+    );
+    assert_eq!(fs.read(&dst.join("app.pdb")).unwrap(), new);
 }
 
 /// The memory claim, made observable: a large file goes end to end without any

@@ -73,7 +73,7 @@ fn main() {
                 size: 1024 + rng.below(60 * 1024),
                 mtime_ns: 1_700_000_000_000_000_000 + i as i64,
                 file_id: i + 1,
-                content_hash,
+                content_hash: syncapp_core::index::ContentHash::from_stored(content_hash),
                 version: 1,
                 generation: 1,
                 flags: 0,
@@ -133,7 +133,9 @@ fn main() {
     let byid_ns = t.elapsed().as_nanos() as f64 / sample_ids.len().max(1) as f64;
 
     let t = Instant::now();
-    let hits = index.by_hash(&sample_hash).expect("by_hash");
+    let hits = index
+        .by_hash(&syncapp_core::index::ContentHash::from_stored(sample_hash))
+        .expect("by_hash");
     let byhash_us = t.elapsed().as_secs_f64() * 1e6;
 
     let t = Instant::now();

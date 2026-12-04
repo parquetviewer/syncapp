@@ -12,7 +12,7 @@ Windows-Desktop und einem MacBook über gewöhnliches WLAN. Der größte kontrol
 Lauf brachte 1 778 539 Dateien und 85,27 GiB auf beiden Seiten Byte für Byte zur
 Deckung, geprüft mit stichprobenhaft gerechnetem SHA-256.
 
-Stand: läuft, täglich im Einsatz. 210 Tests.
+Stand: läuft, täglich im Einsatz. 258 Tests.
 
 ```
 cargo build --release
@@ -65,25 +65,39 @@ Sechs Dinge dort können etwas auslösen:
 - **Adresse einer Gegenstelle** — `192.168.1.5` eintippen, wenn die andere
   Maschine nicht automatisch gefunden wird. Der Port wird ergänzt; ein selbst
   angegebener gewinnt. Eine von Hand gesetzte Adresse steht über dem, was die
-  Erkennung findet, und wird von ihr nicht überschrieben.
+  Erkennung findet, solange sie antwortet. Schweigt sie und meldet dasselbe
+  Gerät im selben Subnetz und auf demselben Port eine andere Adresse, hat DHCP
+  es verschoben, und der Daemon zieht nach.
 - **Prüfen** — vergleicht beide Ordner wirklich: jede Seite bildet
   eine 256-Bit-Summe über sämtliche Pfade und Inhalts-Hashes, und die stimmen
   genau dann überein, wenn in beiden Ordnern dasselbe liegt. Es wird nichts
   übertragen. Ein Dateizähler stimmt zufällig überein; das hier nicht. Weichen
   sie ab, geht „finde wo" mit derselben Summe durch den Baum — ein Austausch pro
   Ebene, alle Unterordner der Ebene auf einmal — und nennt die Unterordner, in
-  denen der Unterschied liegt.
+  denen der Unterschied liegt, und ganz unten die Dateien selbst, mit der Größe
+  jeder einzelnen auf beiden Rechnern.
 - **Ein Unterordner** — mit der Ordner-Schaltfläche auswählen, und beide
   Schaltflächen arbeiten nur noch darauf. Ein Ordner, in den den ganzen Tag
   geschrieben wird, meldet nie Übereinstimmung als Ganzes, und die Frage, die
   jemand tatsächlich hat, betrifft meist genau den Teil, an dem er gerade
   gearbeitet hat.
 - **Der Konfliktzähler** — anklicken, und es steht da, welche Dateien im Konflikt
-  stehen und wo die unterlegene Kopie liegt.
+  stehen und wo die unterlegene Kopie liegt. Ein Konflikt wird einmal
+  entschieden. Treffen dieselben zwei Versionen beim nächsten Abgleich wieder
+  aufeinander, ist das nie ein Mensch, und das Panel sagt es in Rot, mit dem
+  Pfad: ein Fehler zum Melden, kein Grund, noch einmal abzugleichen.
 - **Zurückgehaltene Löschungen** — ein Stapel, den die Sicherung verweigert hat,
-  erscheint als Banner mit einem Knopf, der genau diesen Stapel durchlässt — auf
-  der Maschine, deren Dateien es sind. Das Panel der anderen Maschine sagt, dass
-  der Stapel zurückgehalten wurde, und warum.
+  erscheint als Banner auf der Maschine, deren Dateien es sind, und mit dem,
+  was er enthält: in welchen Verzeichnissen, ob jeweils vollständig, und ob die
+  Bytes jeder Datei noch anderswo im Ordner liegen. Ein verschobener oder
+  umbenannter Ordner sieht für die Sicherung aus wie eine Massenlöschung seiner
+  alten Pfade; der Bericht zeigt, dass jedes Byte unter den neuen Namen
+  weiterlebt und wohin der Ordner gegangen ist. Dateien ohne Kopie stehen
+  zuerst, denn sie verdienen einen Blick. Die vollständige Liste öffnet sich in
+  einem Fenster und liegt als Textdatei neben dem Index. Der Knopf lässt genau
+  die gezeigte Liste durch. Das Panel der anderen Maschine sagt, dass der
+  Stapel zurückgehalten wurde und warum, und welche ihrer Löschungen es waren —
+  mit demselben Bericht: was ein Verschieben war und was wirklich gelöscht ist.
 
 Die schreibenden Routen sind durch ein Token geschützt, das pro Lauf erzeugt
 und in die Seite eingebacken wird, die der Daemon selbst ausliefert: die
@@ -91,7 +105,10 @@ Schaltflächen funktionieren ohne Umstände, eine Anfrage von woanders bekommt
 403. Nichts am Panel kann einen Ordner umkonfigurieren, und das Einzige, was
 eine Datei entfernen kann — einen zurückgehaltenen Stapel durchlassen —
 entfernt nur, was die andere Maschine bereits gelöscht hat, nur auf Geheiß
-einer Person an dieser Maschine und nur nach `.syncapp/trash`.
+einer Person an dieser Maschine und nur nach `.syncapp/trash`. Eine Anfrage,
+deren Host-Header keinen Loopback-Namen trägt, bekommt 403 — sonst könnte eine
+fremde Seite ihren eigenen Namen auf 127.0.0.1 zeigen lassen und die Seite samt
+Token lesen.
 
 Die Beschriftungen im Panel selbst sind auf Russisch; die Namen oben sagen, was
 die Schaltflächen tun. Alles andere — Code, Kommentare, Dokumentation — ist auf
@@ -133,7 +150,25 @@ verschiedene Gewinner wählen. Die unterlegene Kopie geht nach
 `.syncapp/conflicts`, außerhalb des synchronisierten Baums, und nichts davon
 verbreitet sich weiter. Eine Datei `file.sync-conflict-2026.txt` neben dem
 Original würde selbst synchronisiert, danach hätte jedes Gerät eine
-Konfliktkopie, und die Kopien stünden untereinander im Konflikt.
+Konfliktkopie, und die Kopien stünden untereinander im Konflikt. Nur die
+unterlegene Seite schreibt etwas auf, und sie übernimmt die Geschichte des
+Gewinners: Ein mittendrin abgebrochener Abgleich hinterlässt den Konflikt dem
+nächsten, statt einer Geschichte, in der die unterlegene Änderung bloß alt
+aussieht.
+
+**Bevor etwas entschieden wird, wird die Platte gefragt.** Der Index ist nur so
+frisch wie das letzte Lesen des Änderungsjournals — auf einem ausgelasteten Mac
+bis zu einer Minute —, und jede Entscheidung wägt die Version der Gegenstelle
+gegen das ab, was hier laut Index liegt. Eine in dieser Lücke bearbeitete Datei
+sah aus wie die alte Version, die Kopie der Gegenstelle gewann nach Geschichte,
+und die Änderung wurde ohne jede Kopie überschrieben. Jetzt wird zuerst die
+Platte gefragt: ein stat, und ein Hash nur, wenn sich das stat bewegt hat. Eine
+Änderung, die der Index noch nicht kennt, wird genau so verbucht, wie das
+Journal sie verbuchen würde, und die Entscheidung ist eine echte — mit Konflikt
+und Quarantäne, wenn nötig. Die sendende Seite tut dasselbe, damit die
+Geschichte, die mit den Bytes reist, auch diese Bytes beschreibt; und eine große
+Datei, deren Blöcke Minuten brauchen, wird noch einmal geprüft, bevor sie etwas
+ersetzt.
 
 **Maschinell erzeugte Caches bleiben lokal.** Eine `.pyc` in `__pycache__`
 schreibt Python aus der Quelle daneben, mit deren mtime im Kopf — zwei Rechner
@@ -154,10 +189,21 @@ Panel der Maschine, deren Dateien verschwinden würden. Die andere Maschine
 erfährt es ebenfalls: ihr Panel sagt, wie viele Löschungen zurückgehalten wurden
 und warum, statt nur, dass die Ordner noch verschieden sind. Ein
 zurückgehaltener Stapel wird mit einem Knopf unter diesem Banner freigegeben —
-nur dieser Stapel, nur diese Gegenstelle, verbraucht von der Sitzung, die ihn
-anwendet — ohne Neustart. Was angewandt wird, geht zuerst nach `.syncapp/trash`
-und bleibt dort dreißig Tage oder zehn Gigabyte, je nachdem, was zuerst
-aufgebraucht ist.
+genau die Dateien, die auf dem Bildschirm standen, nur von dieser Gegenstelle,
+verbraucht von der Sitzung, die sie anwendet — ohne Neustart. Verlangt die
+andere Maschine inzwischen etwas anderes, greift die Freigabe nicht, und die
+Sicherung beurteilt den neuen Stapel für sich: früher war eine Freigabe eine
+Zahl, und ein Stapel anderer Dateien derselben Größe ging mit einer Antwort
+durch, die über den ersten gegeben worden war. Was angewandt wird, geht zuerst
+nach `.syncapp/trash` und bleibt dort dreißig Tage oder zehn Gigabyte, je
+nachdem, was zuerst aufgebraucht ist.
+
+**Ein Pfad von der Gegenstelle entscheidet nichts.** Jeder Pfad, der über die
+Leitung kommt, wird geprüft, bevor etwas gelesen, geschrieben oder gelöscht
+wird: `..`, ein absoluter Pfad, ein Laufwerksbuchstabe, ein Backslash unter
+Windows und das eigene `.syncapp` werden abgewiesen, und Blöcke gibt es nur für
+Dateien, die der Index kennt. Das Pairing vertraut einem Gerät einen Ordner an,
+nicht die Maschine, auf der er liegt.
 
 **Abwürgen verliert nichts.** Jeder Schreibvorgang ist dauerhaft, bevor er
 verbucht wird; die Position des Beobachters wird erst gespeichert, wenn die von
@@ -193,7 +239,9 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 - **Änderungsstrom** — das USN-Journal unter Windows, FSEvents unter macOS, beide
   mit gespeicherter Position gestartet, sodass ein Neustart nachspielt statt neu
   einzulesen. Eine verlorene Position erzwingt einen vollen Durchlauf und sagt
-  das auch.
+  das auch. Ein umbenannter oder verschobener Ordner wird sofort ganz
+  durchlaufen — die Dateien darin erzeugen keine eigenen Ereignisse — und sein
+  alter Ort verlässt den Index.
 - **Transport** — QUIC (quinn), eine Verbindung je Gegenstelle, jede Nachricht in
   einem eigenen unidirektionalen Stream. Standardmäßig geschlossen: verbinden
   dürfen sich nur gepaarte Geräte.
@@ -203,7 +251,9 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
   beide stehen über der Erkennung.
 - **Übertragung** — kleine Dateien werden gebündelt, große in Blöcke und
   Blockkarten zerlegt, sodass nur das Abweichende über die Leitung geht,
-  zwischengelagert in einer Teildatei, die eine Unterbrechung übersteht.
+  zwischengelagert in einer Teildatei, die eine Unterbrechung übersteht. Blöcke
+  werden in einem 64-MiB-Fenster über die ganze Sitzung angefordert, sodass eine
+  Datei beliebiger Größe jede Seite ein Fenster Speicher kostet statt der Datei.
 
 ## Flags, die man kennen sollte
 
@@ -226,12 +276,26 @@ eintreffende Frame gibt einen weiteren frei — wer antwortet, hat Platz.
 cargo test
 ```
 
-210 Stück, und die interessanten sind keine Unit-Tests. `SimNet` fährt das
-Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt das
-Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
-Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft das,
-worauf es ankommt: welche Version auch immer verliert, sie liegt danach noch
-irgendwo auf der Platte.
+258 Stück, und die interessanten sind keine Unit-Tests. Der
+Konvergenztest fährt Tausende reproduzierbarer Fälle zufälliger Arbeit auf zwei
+Gegenstellen — Anlegen, Bearbeiten, Teiländerungen großer Dateien, Löschen,
+Umbenennen von Dateien und Ordnern, Kopieren, Berühren, Größen rund um die
+Grenzen, an denen sich der Pfad durch den Code ändert —, mit Indizes, die per
+Scan, per Journal oder gar nicht nachziehen, und Abgleichen, die zu Ende laufen,
+mittendrin abbrechen oder laufen, während sich Dateien noch ändern. Danach prüft
+er, worauf es ankommt: Beide Ordner sind gleich, und jede Version, die jemand
+geschrieben und niemand ersetzt hat, liegt im Ordner oder in einer
+Konfliktkopie. Er fand sechs Wege, eine Änderung oder eine Datei zu verlieren,
+an die kein von Hand geschriebenes Szenario herankam. `SimNet` fährt
+das Protokoll unter Umsortierung, Verdopplung und Netztrennung; `SimFs` fährt
+das Schreiben gegen ein Dateisystem, das Absturzsemantik ehrlich nachbildet; die
+Semantik-Suite treibt zwei echte Gegenstellen durch echte Dateien und prüft,
+dass die Version, die verliert, danach noch irgendwo auf der Platte liegt.
+
+Der Inhalts-Hash einer Datei, der Hash eines Blocks und eine Löschung sind drei
+Typen statt eines Arrays aus 32 Bytes. Zwei der Fehler, die das Live-Paar fand,
+kamen davon, das eine dort zu übergeben, wo das andere gemeint war, und keiner
+von beiden kompiliert mehr.
 
 Etliche Tests gibt es, weil eine Änderung sie hat scheitern lassen. Im Kommentar
 über einem solchen Test steht, was es gekostet hat, ihn zu finden — und das ist
@@ -259,9 +323,20 @@ Autostart-Einträge, Verknüpfungen auf dem Desktop und Adresslisten sind
 rechnergebunden: sie enthalten echte Pfade, Geräte-IDs und LAN-Adressen und sind
 anderswo nutzlos — deshalb liegen sie nicht im Repository. Sie sind klein: eine
 Verknüpfung im Autostart oder ein launchd-Agent, der `syncapp daemon
---listen-only` startet, und ein zweiter, der `--once` ausführt und sich beendet.
-Da redb nur einen Schreiber zulässt, muss eine Schaltfläche mit `--once` den
-dauerhaften Daemon für die Dauer ihres Laufs anhalten und danach wieder starten.
+--listen-only` startet, und eine Schaltfläche daneben.
+
+Diese Schaltfläche soll den **laufenden Daemon fragen**: `POST /sync` an sein
+Panel, mit dem Token aus der Seite, die er selbst ausliefert. Die naheliegende
+Alternative — ein zweiter Daemon mit `--once` — muss den dauerhaften erst
+anhalten, da redb nur einen Schreiber zulässt, und einen Daemon mitten im Empfang
+zu töten ist nicht umsonst. Ein Empfang ist erst dauerhaft, dann verbucht: die
+Bytes liegen an ihrem Platz, bevor der Index ihren Hash notiert. Ein dazwischen
+getöteter Daemon hinterlässt die Datei neu auf der Platte und alt im Index, und
+der nächste Start liest den Inhalt der Gegenstelle als eigene Arbeit und erfindet
+eine Änderung, die niemand vorgenommen hat. Der Abgleich sieht das nicht — er
+vergleicht `(Pfad, Hash)`, und die Bytes stimmen überein — und es taucht später
+als Konflikt auf, den der größere Hash entscheidet, ohne Rücksicht darauf, was
+neuer ist. Das Panel zu fragen kommt ganz ohne Töten aus.
 
 ## Lizenz
 

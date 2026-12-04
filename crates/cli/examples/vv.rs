@@ -11,12 +11,15 @@ fn main() {
     let vv = index.version_of(folder, path).expect("version");
     match meta {
         Some(m) => {
-            let h: String = m.content_hash[..8]
+            let h: String = m.content_hash.as_bytes()[..8]
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
             println!("путь     {path}");
             println!("хэш      {h}");
+            println!("размер   {}", m.size);
+            println!("mtime    {} ns", m.mtime_ns);
+            println!("флаги    {}", m.flags);
             println!("версия   {}", m.version);
             println!("история  {vv:?}");
         }

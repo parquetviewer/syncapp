@@ -142,6 +142,14 @@ impl FileSystem for RealFs {
         Ok(())
     }
 
+    fn set_len(&self, path: &Path, len: u64) -> Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(len)?;
+        Ok(())
+    }
+
     fn metadata(&self, path: &Path) -> Result<Meta> {
         let m = std::fs::metadata(path)?;
         Ok(Meta {

@@ -21,7 +21,7 @@ use std::path::Path;
 
 use syncapp_core::applier::{Applier, FileSpec};
 use syncapp_core::fs::{FileSystem, RealFs};
-use syncapp_core::index::{FolderId, Index};
+use syncapp_core::index::{FolderId, Index, Intent};
 use syncapp_core::net::PeerId;
 use syncapp_core::safety::DeletionGuard;
 use syncapp_core::scanner::Scanner;
@@ -348,6 +348,158 @@ fn a_wipe_wider_than_one_wave_is_held_whole() {
     assert_eq!(names(&b.root).len(), 1_300);
 }
 
+/// Runs one session pair where b carries an approval of `approved`.
+fn sync_approved(
+    a: &Peer,
+    b: &Peer,
+    fs: &RealFs,
+    guard: DeletionGuard,
+    approved: &[&str],
+) -> (SessionStats, SessionStats) {
+    use std::sync::Arc;
+    use syncapp_core::safety::DeletionSet;
+
+    let set = Arc::new(DeletionSet::new(approved.iter().copied()));
+    let mut sa = Session::new(fs, &a.index, FOLDER, &a.root).deletion_guard(guard);
+    let mut sb = Session::new(fs, &b.index, FOLDER, &b.root)
+        .deletion_guard(guard)
+        .approved_deletions(set);
+    run_to_completion(&mut sa, &mut sb, 100_000).expect("session");
+    (sa.stats(), sb.stats())
+}
+
+/// Deletions a person approved by name go through; what else the peer wants
+/// deleted is judged against what the folder holds *after* the approved
+/// batch has gone.
+///
+/// Judged against the folder before, approving half of it would make the
+/// other half look like a modest share: here twelve of forty is 30%, under
+/// the brake, while twelve of the twenty that remain is 60%, over it.
+#[test]
+fn approved_deletions_go_through_and_the_rest_is_judged_against_what_remains() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(40);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+    assert_eq!(names(&b.root).len(), 40);
+
+    for (name, _) in &files[..32] {
+        remove(&a.root, name);
+    }
+    reindex(&a);
+    let approved: Vec<&str> = files[..20].iter().map(|(n, _)| n.as_str()).collect();
+    let guard = DeletionGuard::new(1_000, 0.5);
+    let (_, sb) = sync_approved(&a, &b, &fs, guard, &approved);
+
+    assert_eq!(
+        sb.deletions_applied, 20,
+        "the approved batch was not applied"
+    );
+    assert_eq!(
+        sb.deletions_held, 12,
+        "the unapproved twelve should be held"
+    );
+    assert_eq!(names(&b.root).len(), 20);
+    assert!(b.root.join("f025.txt").exists(), "an unapproved file went");
+    assert!(!b.root.join("f005.txt").exists());
+    assert_eq!(
+        trashed(&b.root),
+        20,
+        "the approved deletions skipped the trash"
+    );
+}
+
+/// What lies outside an approval and would not have tripped the brake on its
+/// own is ordinary traffic, applied with the approved batch.
+#[test]
+fn ordinary_deletions_beside_an_approved_batch_are_applied() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(40);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+
+    for (name, _) in &files[..22] {
+        remove(&a.root, name);
+    }
+    reindex(&a);
+    let approved: Vec<&str> = files[..20].iter().map(|(n, _)| n.as_str()).collect();
+    let guard = DeletionGuard::new(1_000, 0.5);
+    let (_, sb) = sync_approved(&a, &b, &fs, guard, &approved);
+
+    assert_eq!(sb.deletions_applied, 22);
+    assert_eq!(sb.deletions_held, 0);
+    assert_eq!(names(&b.root).len(), 18);
+}
+
+/// A tombstone for a path this side never held removes nothing, so it is not
+/// a deletion the guard has to judge.
+///
+/// Measured live: a `node_modules` reinstalled on one machine between two
+/// syncs left 11 132 tombstones for files the other had never received. The
+/// guard counted each as a deletion, held 11 147 where fifteen files would
+/// actually have gone, and held them again on every sync, because a held
+/// batch records nothing and the same tombstones came back each time.
+#[test]
+fn tombstones_for_files_never_received_do_not_trip_the_guard() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    let files = corpus(40);
+    put(&fs, &a.root, &refs(&files));
+    reindex(&a);
+    reindex(&b);
+    sync(&a, &b, &fs);
+    reindex(&b);
+
+    // Twenty files come and go on a before b ever hears of them...
+    let churn: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|i| {
+            (
+                format!("nm/pkg{i}/index.js"),
+                format!("pkg {i}").into_bytes(),
+            )
+        })
+        .collect();
+    put(&fs, &a.root, &refs(&churn));
+    reindex(&a);
+    for (name, _) in &churn {
+        remove(&a.root, name);
+    }
+    // ...and two files b does have are deleted for real.
+    remove(&a.root, "f000.txt");
+    remove(&a.root, "f001.txt");
+    reindex(&a);
+    assert_eq!(a.index.count_tombstones(FOLDER).unwrap(), 22);
+
+    let guard = DeletionGuard::new(5, 1.1);
+    let (_, sb) = sync_with(&a, &b, &fs, guard);
+
+    assert_eq!(
+        sb.deletions_held, 0,
+        "nothing here was going to be removed but two files"
+    );
+    assert_eq!(
+        sb.deletions_applied, 2,
+        "only files that went to the trash count"
+    );
+    assert!(!b.root.join("f000.txt").exists());
+    assert_eq!(names(&b.root).len(), 38);
+    assert_eq!(trashed(&b.root), 2);
+
+    // Recorded, so the same tombstones are not offered again.
+    reindex(&b);
+    let (_, sb) = sync_with(&a, &b, &fs, guard);
+    assert_eq!(sb.wanted, 0, "the tombstones came back: {sb:?}");
+    assert_eq!(sb.deletions_held, 0);
+}
+
 /// Re-creating a deleted file is an ordinary edit, not a fight with the
 /// tombstone.
 #[test]
@@ -507,6 +659,75 @@ fn concurrent_edits_conflict_and_neither_version_is_lost() {
     // Quarantine is outside the synced tree. A conflict copy written inside it
     // would sync, so every device would get one, and those would then conflict.
     assert_eq!(names(loser_root), vec!["notes.txt".to_string()]);
+}
+
+/// The same race on a file too big to bundle, which travels as a block map.
+///
+/// The winner is the larger content hash, and both sides have to compare the
+/// same two numbers. A block map used to be judged by a hash *of its block
+/// hashes*, a different number from the content hash the other side compares,
+/// so each machine was weighing its own content against something the other
+/// never looked at. In about half of all races they disagreed: either both kept
+/// their own — each merged the other's history, and the pair re-ran the same
+/// conflict every session, for ever — or both took the other's. Measured live
+/// as one 68 KB `sql.py` reported «различается» for four hours, both panels
+/// claiming to have kept their version, until a later edit on one side won by
+/// history alone. Several pairs, because any one of them picks a direction by
+/// chance.
+#[test]
+fn concurrent_edits_of_a_large_file_agree_on_the_winner() {
+    let fs = RealFs::new();
+    // Past BUNDLE_MAX (64 KiB), so it goes by block map; the last pair spans
+    // more than one block.
+    let body = |tag: &str, seed: usize, len: usize| -> Vec<u8> {
+        format!("{tag}{seed}.")
+            .into_bytes()
+            .into_iter()
+            .cycle()
+            .take(len)
+            .collect()
+    };
+    for seed in 0..12 {
+        let len = if seed == 11 { 1_500_000 } else { 100_000 };
+        let (a, b) = (peer("a"), peer("b"));
+        let shared = body("shared", seed, len);
+        put(&fs, &a.root, &[("big.py", &shared)]);
+        put(&fs, &b.root, &[("big.py", &shared)]);
+        reindex(&a);
+        reindex(&b);
+
+        let (mine, theirs) = (body("a", seed, len), body("b", seed, len));
+        put(&fs, &a.root, &[("big.py", &mine)]);
+        put(&fs, &b.root, &[("big.py", &theirs)]);
+        reindex(&a);
+        reindex(&b);
+
+        let (sa, sb) = sync(&a, &b, &fs);
+        assert_eq!((sa.conflicts, sb.conflicts), (1, 1), "pair {seed}");
+        let on_a = fs.read(&a.root.join("big.py")).unwrap();
+        let on_b = fs.read(&b.root.join("big.py")).unwrap();
+        assert!(
+            on_a == on_b,
+            "pair {seed}: the two machines picked different winners"
+        );
+        let (loser, loser_root, winner_root) = if on_a == mine {
+            (&theirs, &b.root, &a.root)
+        } else {
+            (&mine, &a.root, &b.root)
+        };
+        assert_eq!(quarantined(loser_root), vec![loser.clone()], "pair {seed}");
+        assert!(quarantined(winner_root).is_empty(), "pair {seed}");
+
+        // And it stays settled.
+        reindex(&a);
+        reindex(&b);
+        let (sa, sb) = sync(&a, &b, &fs);
+        assert_eq!(
+            (sa.conflicts, sb.conflicts),
+            (0, 0),
+            "pair {seed}: rediscovered"
+        );
+    }
 }
 
 /// A third session must not rediscover the same conflict. The merged history is
@@ -987,6 +1208,76 @@ fn concurrent_edits_seen_by_the_change_feed_still_conflict() {
     assert_eq!(sb.conflicts, 1);
 }
 
+/// The incident of 2026-09-14, end to end.
+///
+/// Pressing the sync button used to `taskkill /F` the resident daemon, so a
+/// receive in flight died between the bytes landing and the index recording
+/// them. The receiving side then described the peer's file as its own work.
+/// Nothing could notice: reconciliation compares `(path, hash)` and the bytes
+/// agreed. It waited for the sender's next real edit, which read as concurrent,
+/// and the conflict was decided by the larger hash — recency-blind, and on the
+/// day it handed two of four files back to the stale copy.
+///
+/// Without the intent this fails: `sa.conflicts` and `sb.conflicts` are 1 and a
+/// copy is set aside for a file only one machine ever edited.
+#[test]
+fn an_interrupted_receive_does_not_conflict_on_the_next_sync() {
+    let fs = RealFs::new();
+    let (a, b) = (peer("a"), peer("b"));
+    put(&fs, &a.root, &[("notes/plan.txt", b"shared")]);
+    put(&fs, &b.root, &[("notes/plan.txt", b"shared")]);
+    reindex(&a);
+    reindex(&b);
+
+    // A edits, and records it the ordinary way.
+    put(&fs, &a.root, &[("notes/plan.txt", b"a's newer version")]);
+    feed(&a, "notes/plan.txt");
+
+    // B receives those bytes and dies before recording them. What the session
+    // declared before writing is taken from A, because that is exactly what it
+    // would have sent.
+    let hash = a
+        .index
+        .get(FOLDER, "notes/plan.txt")
+        .unwrap()
+        .unwrap()
+        .content_hash;
+    let version = a.index.version_of(FOLDER, "notes/plan.txt").unwrap();
+    let mut ing = b.index.ingest().unwrap();
+    ing.put_intents_many(
+        FOLDER,
+        &[(
+            "notes/plan.txt",
+            Intent {
+                claim: syncapp_core::index::Claim::Live(hash),
+                version,
+                at_ns: 1,
+            },
+        )],
+    )
+    .unwrap();
+    ing.commit().unwrap();
+    put(&fs, &b.root, &[("notes/plan.txt", b"a's newer version")]);
+
+    // The replay after the restart: the watcher names the daemon's own writes.
+    feed(&b, "notes/plan.txt");
+
+    let (sa, sb) = sync(&a, &b, &fs);
+    assert_eq!(
+        (sa.conflicts, sb.conflicts),
+        (0, 0),
+        "an interrupted receive came back as a conflict"
+    );
+    assert!(
+        quarantined(&b.root).is_empty(),
+        "a file only one machine ever edited was set aside"
+    );
+    assert_eq!(
+        std::fs::read(b.root.join("notes").join("plan.txt")).unwrap(),
+        b"a's newer version".to_vec()
+    );
+}
+
 /// What the daemon does: the watcher named a path, the scanner re-reads it.
 fn feed(p: &Peer, path: &str) {
     let entry = walk::stat_entry(&p.root, path).expect("stat");
@@ -1206,7 +1497,7 @@ fn an_offered_cache_from_a_stale_peer_is_refused() {
             size: entry.size,
             mtime_ns: entry.mtime_ns,
             file_id: entry.file_id,
-            content_hash: [7u8; 32],
+            content_hash: syncapp_core::index::ContentHash::from_stored([7u8; 32]),
             version: 1,
             generation: 1,
             flags: 0,
@@ -1327,8 +1618,9 @@ fn an_audit_counts_files_the_way_the_greeting_does() {
 }
 
 /// The check that says where: one exchange per level, and the level's answer
-/// is which children differ — by name, with both sides' live counts, and
-/// "nothing at all" for a side that has no entry for the child.
+/// is which children differ — subfolders and the files lying directly in the
+/// level, by name, with both sides' live counts and sizes, and "nothing at
+/// all" for a side that has no entry for the child.
 ///
 /// Measured live three evenings running: "папки различаются" with the same
 /// count on both sides, the cause a live database in one subfolder, and the
@@ -1358,7 +1650,7 @@ fn a_locate_names_the_children_that_differ() {
     let (sa, _) = locate(&a, &b, &fs, "");
     let l = sa.locate.expect("no answer");
     assert!(l.differing.is_empty(), "{:?}", l.differing);
-    assert_eq!(l.same, 3, "the root's children: its own files, deep, flat");
+    assert_eq!(l.same, 22, "the root's children: its 20 files, deep, flat");
 
     // a gains a file two levels down and one in the root; b hears nothing.
     put(
@@ -1371,20 +1663,20 @@ fn a_locate_names_the_children_that_differ() {
     let (sa, sb) = locate(&a, &b, &fs, "");
     let l = sa.locate.expect("no answer");
     let names: Vec<&str> = l.differing.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, vec!["", "deep"], "{:?}", l.differing);
-    assert_eq!(
-        l.differing[0].ours_files,
-        Some(21),
-        "root files: the corpus and top.txt"
-    );
-    assert_eq!(l.differing[0].theirs_files, Some(20));
-    assert_eq!(l.differing[1].ours_files, Some(3));
-    assert_eq!(l.differing[1].theirs_files, Some(2));
-    assert_eq!(l.same, 1, "flat still agrees");
+    assert_eq!(names, vec!["deep", "top.txt"], "{:?}", l.differing);
+    assert!(!l.differing[0].file);
+    assert_eq!(l.differing[0].ours_files, Some(3));
+    assert_eq!(l.differing[0].theirs_files, Some(2));
+    // The file in the root is named itself, not "the root's files".
+    assert!(l.differing[1].file);
+    assert_eq!(l.differing[1].ours_files, Some(1));
+    assert_eq!(l.differing[1].theirs_files, None);
+    assert_eq!(l.differing[1].ours_bytes, Some(3));
+    assert_eq!(l.same, 21, "the corpus and flat still agree");
     // The answering side kept the same comparison, seen from its side.
     let lb = sb.locate.expect("the answering side kept no comparison");
-    assert_eq!(lb.differing[1].ours_files, Some(2));
-    assert_eq!(lb.differing[1].theirs_files, Some(3));
+    assert_eq!(lb.differing[0].ours_files, Some(2));
+    assert_eq!(lb.differing[0].theirs_files, Some(3));
 
     // The next level, asked about only the child that differed.
     let (sa, _) = locate(&a, &b, &fs, "deep");
@@ -1405,6 +1697,16 @@ fn a_locate_names_the_children_that_differ() {
         .expect("fresh not listed");
     assert_eq!(fresh.ours_files, Some(1));
     assert_eq!(fresh.theirs_files, None);
+
+    // The same file, different on each side: both sizes, at the level it is in.
+    put(&fs, &a.root, &[("flat/z.txt", b"z, longer now")]);
+    reindex(&a);
+    let (sa, _) = locate(&a, &b, &fs, "flat");
+    let l = sa.locate.expect("no answer");
+    assert_eq!(l.differing.len(), 1, "{:?}", l.differing);
+    let z = &l.differing[0];
+    assert_eq!((z.name.as_str(), z.file), ("z.txt", true));
+    assert_eq!((z.ours_bytes, z.theirs_bytes), (Some(13), Some(1)));
 }
 
 /// Drives one locate between two peers, the way the hub does.
@@ -1560,4 +1862,72 @@ fn audit_in(a: &Peer, b: &Peer, fs: &RealFs, prefix: &str) -> (SessionStats, Ses
         }
     }
     (sa.stats(), sb.stats())
+}
+
+/// A live row whose content hash is the all-zero sentinel is damage, and it is
+/// damage that never heals on its own.
+///
+/// A session records the hash *reconciliation* reported for a path it fetched
+/// by block map. When the peer held a tombstone as the summaries were exchanged
+/// and the file was revived before it served, that reported hash is the
+/// sentinel, and it lands against real bytes as a live row hashing to zeros.
+/// From then on the row reconciles as zeros while the peer reconciles the real
+/// hash, so the two never agree; and because the sentinel reads as a deletion
+/// to `decide`, the damaged side's newer history keeps winning and the same
+/// files are fetched again every session. Measured live as 297 files moving on
+/// every sync between two folders whose bytes were byte-for-byte identical.
+///
+/// The stat tuple cannot be allowed to certify such a row: the bytes on disk
+/// never move again, so nothing would ever reread them.
+#[test]
+fn a_live_row_with_a_zeroed_hash_is_reread_and_then_converges() {
+    let fs = RealFs;
+    let (a, b) = (peer("a"), peer("b"));
+    // Big enough to travel by block map — the route that records the hash
+    // reconciliation reported rather than one computed from the bytes.
+    let clip = vec![7u8; 512 * 1024];
+    put(&fs, &a.root, &[("media/clip.mp4", &clip[..])]);
+    put(&fs, &b.root, &[("media/clip.mp4", &clip[..])]);
+    reindex(&a);
+    reindex(&b);
+
+    let real = b
+        .index
+        .get(FOLDER, "media/clip.mp4")
+        .unwrap()
+        .unwrap()
+        .content_hash;
+
+    // Exactly the shape a mid-session revival leaves behind: live row, sentinel
+    // hash, stat tuple still matching the untouched file on disk.
+    let mut damaged = a.index.get(FOLDER, "media/clip.mp4").unwrap().unwrap();
+    damaged.content_hash = syncapp_core::index::ContentHash::from_stored([0u8; 32]);
+    let mut ing = a.index.ingest().unwrap();
+    ing.put(FOLDER, "media/clip.mp4", &damaged).unwrap();
+    ing.commit().unwrap();
+    assert!(
+        !damaged.is_deleted(),
+        "the row is live; only its hash is wrong"
+    );
+
+    reindex(&a);
+
+    let healed = a.index.get(FOLDER, "media/clip.mp4").unwrap().unwrap();
+    assert_ne!(
+        healed.content_hash,
+        syncapp_core::index::ContentHash::from_stored([0u8; 32]),
+        "the scan must reread a row carrying the sentinel instead of trusting its stat tuple"
+    );
+    assert_eq!(
+        healed.content_hash, real,
+        "rereading must restore the hash the bytes actually have"
+    );
+
+    // And the pair agrees again: identical folders move nothing.
+    let (sa, sb) = sync(&a, &b, &fs);
+    assert_eq!(
+        (sa.files_received, sb.files_received),
+        (0, 0),
+        "byte-for-byte identical folders must not re-fetch anything"
+    );
 }

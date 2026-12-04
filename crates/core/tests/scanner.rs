@@ -7,8 +7,10 @@
 
 use std::sync::Mutex;
 
-use syncapp_core::index::{Hash, Index};
+use syncapp_core::index::{Claim, ContentHash, Index, Intent};
+use syncapp_core::net::PeerId;
 use syncapp_core::scanner::{ScanEntry, Scanner};
+use syncapp_core::versions::VersionVector;
 
 fn open() -> (tempfile::TempDir, Index) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -50,7 +52,7 @@ impl Hasher {
         }
     }
 
-    fn hash(&self, e: &ScanEntry) -> std::io::Result<Hash> {
+    fn hash(&self, e: &ScanEntry) -> std::io::Result<ContentHash> {
         self.asked.lock().unwrap().push(e.path.clone());
         if let Some((p, kind)) = &self.fail
             && *p == e.path
@@ -59,7 +61,7 @@ impl Hasher {
         }
         let mut h = [0u8; 32];
         h[0..8].copy_from_slice(&e.size.to_le_bytes());
-        Ok(h)
+        Ok(ContentHash::from_stored(h))
     }
 
     fn asked(&self) -> Vec<String> {
@@ -217,6 +219,246 @@ fn batching_does_not_change_the_result() {
         counts.push(index.count(1).unwrap());
     }
     assert_eq!(counts, vec![50, 50, 50]);
+}
+
+/// What [`Hasher`] answers for a file of this size, so a test can declare the
+/// hash a receive was about to write.
+fn hash_of(size: u64) -> ContentHash {
+    let mut h = [0u8; 32];
+    h[0..8].copy_from_slice(&size.to_le_bytes());
+    ContentHash::from_stored(h)
+}
+
+fn declare(index: &Index, path: &str, hash: ContentHash, version: &VersionVector, deletion: bool) {
+    let mut ing = index.ingest().expect("ingest");
+    ing.put_intents_many(
+        1,
+        &[(
+            path,
+            Intent {
+                claim: if deletion {
+                    Claim::Deleted
+                } else {
+                    Claim::Live(hash)
+                },
+                version: version.clone(),
+                at_ns: 1,
+            },
+        )],
+    )
+    .expect("put intent");
+    ing.commit().expect("commit");
+}
+
+fn history(n: u64, device: PeerId) -> VersionVector {
+    let mut vv = VersionVector::new();
+    for _ in 0..n {
+        vv.bump(device);
+    }
+    vv
+}
+
+/// A receive that died between the bytes landing and the hash being recorded is
+/// finished, not mistaken for local work.
+///
+/// This is the incident of 2026-09-14 reduced to one file. The index still
+/// describes the old content while the disk holds the peer's new content, and
+/// the obvious reading — "the hash moved, so somebody edited it here" — invents
+/// a counter for work nobody did. Nothing rewrites it afterwards and
+/// reconciliation cannot see it, because reconciliation compares `(path, hash)`
+/// and the bytes agree. It waits for the peer's next real edit, which then reads
+/// as concurrent, and the conflict is settled by the larger hash: a coin flip
+/// that can hand the older file back.
+#[test]
+fn an_interrupted_receive_is_not_a_local_edit() {
+    let (_d, index) = open();
+    let (me, peer) = (PeerId::synthetic(1), PeerId::synthetic(2));
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+
+    // Declared, then killed: new bytes on disk, old hash in the index.
+    declare(&index, "notes.txt", hash_of(20), &history(1, peer), false);
+
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(vec![entry("notes.txt", 20, 2)], &[], |e| h.hash(e))
+        .expect("apply_changes");
+
+    assert_eq!(st.adopted, 1, "the declared receive was not recognised");
+    assert_eq!(st.edited, 0, "a received file was recorded as a local edit");
+
+    let vv = index.version_of(1, "notes.txt").unwrap();
+    assert_eq!(vv.get(&me), 0, "the receiver invented a local counter");
+    assert_eq!(vv.get(&peer), 1, "the peer's history was not adopted");
+    assert_eq!(
+        index.get(1, "notes.txt").unwrap().unwrap().content_hash,
+        hash_of(20),
+        "the bytes actually on disk were not recorded"
+    );
+}
+
+/// The suppression is keyed on the bytes, so it cannot hide an edit: a declared
+/// receive that never landed leaves the local edit that did land untouched.
+#[test]
+fn an_intent_that_never_landed_does_not_swallow_a_real_edit() {
+    let (_d, index) = open();
+    let (me, peer) = (PeerId::synthetic(1), PeerId::synthetic(2));
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+
+    // The peer was going to send something else entirely.
+    declare(&index, "notes.txt", hash_of(99), &history(1, peer), false);
+
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(vec![entry("notes.txt", 20, 2)], &[], |e| h.hash(e))
+        .expect("apply_changes");
+
+    assert_eq!(st.adopted, 0, "bytes nobody declared were adopted anyway");
+    assert_eq!(st.edited, 1, "a real local edit was not recorded");
+    assert_eq!(index.version_of(1, "notes.txt").unwrap().get(&me), 1);
+}
+
+/// An intent is spent once it is honoured: a second scan of the same file is an
+/// ordinary one, so a later genuine edit still bumps.
+#[test]
+fn an_intent_is_consumed() {
+    let (_d, index) = open();
+    let (me, peer) = (PeerId::synthetic(1), PeerId::synthetic(2));
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+    declare(&index, "notes.txt", hash_of(20), &history(1, peer), false);
+    Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(vec![entry("notes.txt", 20, 2)], &[], |e| h.hash(e))
+        .expect("first");
+
+    // A real edit afterwards, with the intent already spent.
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(vec![entry("notes.txt", 30, 3)], &[], |e| h.hash(e))
+        .expect("second");
+
+    assert_eq!(st.adopted, 0, "a spent intent was honoured twice");
+    assert_eq!(st.edited, 1, "the edit after the receive was swallowed");
+    assert_eq!(index.version_of(1, "notes.txt").unwrap().get(&me), 1);
+}
+
+/// The guard against the worst outcome available here: an adopted row must keep
+/// the current scan generation, or the stale sweep tombstones a live file.
+#[test]
+fn adopting_an_intent_keeps_the_scan_generation() {
+    let (_d, index) = open();
+    let (me, peer) = (PeerId::synthetic(1), PeerId::synthetic(2));
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+    declare(&index, "notes.txt", hash_of(20), &history(1, peer), false);
+
+    // A full scan, which is the pass that sweeps what it did not see.
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 20, 2)], |e| h.hash(e))
+        .expect("scan");
+
+    assert_eq!(st.adopted, 1);
+    assert_eq!(index.count_tombstones(1).unwrap(), 0, "the sweep buried it");
+    assert!(!index.get(1, "notes.txt").unwrap().unwrap().is_deleted());
+}
+
+/// An intent is never a claim about content. One whose bytes never arrived
+/// leaves no row behind, so the index still cannot over-claim after a crash.
+#[test]
+fn an_intent_alone_never_creates_a_row() {
+    let (_d, index) = open();
+    let peer = PeerId::synthetic(2);
+    let h = Hasher::new();
+
+    declare(
+        &index,
+        "never-arrived.txt",
+        hash_of(20),
+        &history(1, peer),
+        false,
+    );
+    Scanner::new(&index, 1)
+        .device(PeerId::synthetic(1))
+        .scan(Vec::new(), |e| h.hash(e))
+        .expect("scan");
+
+    assert_eq!(index.get(1, "never-arrived.txt").unwrap(), None);
+    assert_eq!(index.count(1).unwrap(), 0);
+}
+
+/// The same rule on the way out: a deletion this daemon carried out on a peer's
+/// instruction, and did not live to record, is not a local decision.
+#[test]
+fn an_interrupted_deletion_is_not_a_local_deletion() {
+    let (_d, index) = open();
+    let (me, peer) = (PeerId::synthetic(1), PeerId::synthetic(2));
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+    declare(&index, "notes.txt", hash_of(0), &history(3, peer), true);
+
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(Vec::new(), &["notes.txt".to_string()], |e| h.hash(e))
+        .expect("apply_changes");
+
+    assert_eq!(st.deleted, 1);
+    let vv = index.version_of(1, "notes.txt").unwrap();
+    assert_eq!(
+        vv.get(&me),
+        0,
+        "the deletion was recorded as this side's own"
+    );
+    assert_eq!(vv.get(&peer), 3, "the peer's history was not carried over");
+}
+
+/// A revival with no intent behind it is still local work, whatever its bytes —
+/// the case that cost ten thousand files once and must not be loosened here.
+#[test]
+fn a_local_revival_over_a_tombstone_still_bumps() {
+    let (_d, index) = open();
+    let me = PeerId::synthetic(1);
+    let h = Hasher::new();
+
+    Scanner::new(&index, 1)
+        .device(me)
+        .scan(vec![entry("notes.txt", 10, 1)], |e| h.hash(e))
+        .unwrap();
+    Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(Vec::new(), &["notes.txt".to_string()], |e| h.hash(e))
+        .expect("delete");
+
+    let st = Scanner::new(&index, 1)
+        .device(me)
+        .apply_changes(vec![entry("notes.txt", 10, 4)], &[], |e| h.hash(e))
+        .expect("revive");
+
+    assert_eq!(st.adopted, 0);
+    assert_eq!(st.edited, 1, "a revival stopped counting as an edit");
+    assert_eq!(index.version_of(1, "notes.txt").unwrap().get(&me), 2);
 }
 
 /// The change feed reports every write the daemon itself makes, including the
@@ -399,7 +641,7 @@ fn forgetting_matching_rows_reaches_scattered_paths() {
                 size: sz,
                 mtime_ns: 1,
                 file_id: 0,
-                content_hash: [9u8; 32],
+                content_hash: ContentHash::from_stored([9u8; 32]),
                 version: 1,
                 generation: 1,
                 flags: 0,

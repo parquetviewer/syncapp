@@ -39,6 +39,21 @@
   .held .approve { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
   .held .approve button { background: var(--bad); color: #fff; padding: 6px 14px; font-size: 13px; }
   .held .approve .msg { font-size: 12px; color: var(--dim); }
+  .verdict { margin: 8px 0 2px; font-size: 13px; color: var(--fg); }
+  .verdict.ok { color: var(--ok); }
+  .verdict.bad { color: var(--bad); }
+  .verdict small { display: block; color: var(--dim); margin-top: 2px; }
+  .where { margin: 4px 0 2px; font-size: 13px; }
+  .where div { word-break: break-all; }
+  .where .g { padding-left: 12px; }
+  .where .to { color: var(--dim); }
+  .acts { display: flex; gap: 14px; align-items: center; margin: 6px 0 8px; flex-wrap: wrap; font-size: 13px; }
+  .acts button { background: var(--line); color: var(--fg); padding: 5px 12px; font-size: 12px; }
+  .acts a { color: var(--accent); }
+  .hf { border-top: 1px solid var(--line); padding: 7px 0; font-size: 13px; }
+  .hf .p { word-break: break-all; }
+  .hf .s { font-size: 12px; color: var(--dim); word-break: break-all; }
+  .hf.only .s { color: var(--bad); }
   .peer .note { margin-top: 6px; font-size: 12px; }
   .peer .note.warn { color: var(--warn); }
   .peer .note.ok { color: var(--ok); }
@@ -129,15 +144,17 @@
   .stats .open-conf:hover { filter: brightness(1.25); }
   #modal { position: fixed; inset: 0; background: #000a; z-index: 10;
            display: none; align-items: center; justify-content: center; padding: 20px; }
-  #modal.open { display: flex; }
-  #modal .box {
+  #modal.open, #heldmodal.open { display: flex; }
+  #heldmodal { position: fixed; inset: 0; background: #000a; z-index: 10;
+               display: none; align-items: center; justify-content: center; padding: 20px; }
+  #modal .box, #heldmodal .box {
     background: var(--card); border: 1px solid var(--line); border-radius: 10px;
     width: 100%; max-width: 720px; max-height: 82vh; overflow: auto; padding: 16px 20px 20px;
   }
-  #modal h3 { font-size: 15px; display: flex; align-items: baseline; gap: 12px; }
-  #modal h3 button { margin-left: auto; padding: 3px 10px; font-size: 12px;
+  #modal h3, #heldmodal h3 { font-size: 15px; display: flex; align-items: baseline; gap: 12px; }
+  #modal h3 button, #heldmodal h3 button { margin-left: auto; padding: 3px 10px; font-size: 12px;
                      background: var(--line); color: var(--fg); }
-  #modal .what { color: var(--dim); font-size: 13px; margin: 8px 0 4px; }
+  #modal .what, #heldmodal .what { color: var(--dim); font-size: 13px; margin: 8px 0 4px; }
   .conf { border-top: 1px solid var(--line); padding: 9px 0 8px; font-size: 13px; }
   .conf .p { word-break: break-all; }
   .conf .where { color: var(--dim); font-size: 12px; margin-top: 2px; word-break: break-all; }
@@ -200,6 +217,12 @@
     <div id="modal-body"></div>
   </div></div>
 
+  <div id="heldmodal"><div class="box">
+    <h3>Удержанные удаления <span id="hm-count" class="hint"></span>
+        <button id="hm-x">закрыть</button></h3>
+    <div id="hm-body"></div>
+  </div></div>
+
   <div id="err">нет связи с демоном — он остановлен?</div>
   <div id="warnings"></div>
   <div id="held"></div>
@@ -228,6 +251,15 @@ const hhmm = t => new Date(t * 1000).toLocaleTimeString('ru-RU');
 
 const STATES = { scanning: 'сканирует', watching: 'наблюдает', syncing: 'синхронизирует' };
 
+// Зажата ли сейчас кнопка мыши — см. render(). Ловится на фазе захвата,
+// чтобы ни один обработчик ниже не успел её проглотить.
+let pointerDown = false;
+document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+document.addEventListener('pointerup', () => { pointerDown = false; }, true);
+document.addEventListener('pointercancel', () => { pointerDown = false; }, true);
+// Что сейчас нарисовано в баннере удержанных удалений.
+let shownHeld = '';
+
 function render(s) {
   $('err').style.display = 'none';
   $('device').textContent = (s.device_name || '') + ' · ' + s.device_id.slice(0, 8);
@@ -244,21 +276,34 @@ function render(s) {
   $('warnings').innerHTML = (s.warnings || []).map(w =>
     `<div class="warn2">⚠ ${esc(w)}</div>`).join('');
 
-  $('held').innerHTML = s.held.map(h => `
+  // Пока кнопка мыши зажата, баннер и карточки не перерисовываются: замена
+  // innerHTML между нажатием и отпусканием уничтожает кнопку под курсором, и
+  // клик пропадает — в том числе «Да, удалить». При обновлении раз в секунду
+  // так терялось примерно каждое десятое нажатие.
+  if (pointerDown) return;
+
+  const heldHtml = s.held.map(h => `
     <div class="held">
-      <h3>Удаления удержаны</h3>
+      <h3>Удаления удержаны — ${num(h.deletions)} файлов от ${esc(h.peer)}</h3>
       <p>${esc(h.reason)}</p>
-      <small>от ${esc(h.peer)} в ${hhmm(h.at)} — <b>ничего не удалено</b>. Вторая машина
-      сообщает, что <b>${num(h.deletions)}</b> файлов у неё удалены, и тормоз счёл это похожим
-      на аварию: отвалившийся диск, не та папка, ошибка. Если так — ничего не нажимай и
-      проверь папку на той машине. Если это твоё намеренное удаление — нажми кнопку:
-      файлы здесь уйдут в <code>.syncapp/trash</code> и хранятся там 30 дней. Разрешение
-      действует на эту пачку и только на неё.</small>
+      ${heldSummary(h.report, 'here', h.peer_id)}
+      <small>в ${hhmm(h.at)} — <b>ничего не удалено</b>. Вторая машина сообщает, что эти
+      файлы у неё удалены, и тормоз счёл это похожим на аварию: отвалившийся диск, не та
+      папка, ошибка. Если так — ничего не нажимай и проверь папку на той машине. Если это
+      твоё намеренное удаление — нажми кнопку: файлы здесь уйдут в
+      <code>.syncapp/trash</code> и хранятся там 30 дней. Разрешение действует ровно на
+      этот список: попросит вторая машина удалить что-то ещё — тормоз спросит снова.</small>
       <div class="approve">
-        <button class="approve-go" data-peer="${esc(h.peer_id)}">Да, удалить эти ${num(h.deletions)} файлов</button>
+        <button class="approve-go" data-peer="${esc(h.peer_id)}" data-id="${esc(h.id)}">Да, удалить эти ${num(h.deletions)} файлов</button>
         <span class="msg">${esc(approveMsg[h.peer_id] || '')}</span>
       </div>
     </div>`).join('');
+  // Только когда что-то изменилось: иначе каждую секунду сбрасывается
+  // выделение текста — а путь из баннера хочется скопировать.
+  if (heldHtml !== shownHeld) {
+    shownHeld = heldHtml;
+    $('held').innerHTML = heldHtml;
+  }
 
   // Кто печатал в поле адреса и где стоял курсор — иначе следующая же
   // перерисовка (раз в секунду) сотрёт набранное на середине слова.
@@ -314,7 +359,9 @@ function render(s) {
       ${p.held_by_peer ? `<div class="note warn">вторая машина придержала <b>${num(p.held_by_peer.deletions)}</b>
           наших удалений — считает их возможной аварией (${esc(p.held_by_peer.reason)}). У неё ничего
           не удалено, поэтому папки различаются. Если удаление намеренное — разреши его на <b>её</b>
-          панели: кнопка под красным баннером.</div>` : ''}
+          панели: кнопка под красным баннером.${p.held_by_peer.named < p.held_by_peer.deletions
+            ? ` Она назвала ${num(p.held_by_peer.named)} из них — равномерную выборку.` : ''}</div>
+          ${heldSummary(p.held_by_peer.report, 'there', p.id)}` : ''}
       ${p.deletions_allowed ? `<div class="note ok">разрешено до <b>${num(p.deletions_allowed)}</b> удалений
           от этого устройства — применится при следующей синхронизации</div>` : ''}
       ${showBar ? `<div class="bar"><div style="width:${pctBytes || pct}%"></div></div>` : ''}
@@ -411,6 +458,11 @@ function syncButton(s) {
         ? `синхронизация прошла, но вторая машина придержала ${num(held.deletions)} удалений — разреши их на её панели`
         : 'синхронизация прошла, но папки уже различаются — нажми «найти где» под проверкой';
       msg.className = 'hint';
+    } else if (s.sync_failed && s.sync_failed.at >= pressedAt) {
+      // Никто не ответил: передачи не было, и «завершена» здесь было бы
+      // неправдой.
+      msg.textContent = s.sync_failed.text;
+      msg.className = 'hint bad';
     } else {
       // Проверка не состоялась (пир ушёл сразу после передачи) — сказать
       // меньше честнее, чем угадать.
@@ -462,7 +514,13 @@ const approveMsg = {};
 
 // Разрешить придержанные удаления — с этой машины, потому что удалять
 // собираются здесь. Демон снимает баннер сам, как только заберёт просьбу.
+//
+// С просьбой уходит id пачки, которая была на экране. Если за это время
+// вторая машина прислала другой список, демон откажет, а не разрешит новый
+// список по ответу, данному про старый.
 $('held').addEventListener('click', async e => {
+  const open = e.target.closest('.held-open');
+  if (open) { openHeld(open.dataset.peer, open.dataset.side); return; }
   const btn = e.target.closest('.approve-go');
   if (!btn) return;
   const peer = btn.dataset.peer;
@@ -470,13 +528,172 @@ $('held').addEventListener('click', async e => {
   approveMsg[peer] = 'разрешаю…';
   try {
     const r = await fetch('/approve-deletions?token=' + encodeURIComponent(TOKEN)
-      + '&peer=' + encodeURIComponent(peer), { method: 'POST' });
+      + '&peer=' + encodeURIComponent(peer) + '&id=' + encodeURIComponent(btn.dataset.id),
+      { method: 'POST' });
     const j = await r.json();
     approveMsg[peer] = j.ok ? 'разрешено — применяю' : (j.reason || 'не вышло');
   } catch {
     approveMsg[peer] = 'демон не отвечает';
   }
 });
+
+// ---- что именно удержано ----
+//
+// Раньше баннер давал число, причину и кнопку — и больше ничего. «11 140
+// удалений, выше порога в 10 000» не говорит, какие это файлы и можно ли их
+// удалять: приходилось лезть в обе папки руками. Теперь демон разбирает
+// пачку: в каких она папках, целиком ли, и есть ли у каждого файла такая же
+// копия где-то ещё в папке. Перенос или переименование папки для тормоза
+// выглядит как массовое удаление старых путей, но все байты живы под новыми
+// именами — это и видно по копиям. Файлы без копии — то, на что стоит
+// посмотреть перед кнопкой.
+//
+// side: 'here' — пачку держит эта машина, файлы её; 'there' — вторая машина
+// держит наши удаления, и разбор идёт по нашим надгробиям: перенесли мы эти
+// файлы или удалили по-настоящему.
+
+// Папка по имени; корень — словами, в нужном падеже: «внутри корня папки»,
+// «копии в корне папки».
+const dirOf = d => d ? `«${esc(d)}»` : 'корня папки';
+const dirIn = d => d ? `«${esc(d)}»` : 'корне папки';
+const nfiles = n => num(n) + ' ' + plural(n, 'файл', 'файла', 'файлов');
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+function heldVerdict(r, side) {
+  const empty = r.empty ? `, ещё ${nfiles(r.empty)} пустые` : '';
+  const sample = r.examined < r.total
+    ? `<small>проверена выборка: ${num(r.examined)} из ${num(r.total)} — пачка слишком большая, чтобы проверить каждый</small>` : '';
+  if (side === 'here') {
+    if (r.nothing_lost) {
+      return `<div class="verdict ok">Похоже на перенос или переименование: у всех ${nfiles(r.copied)}
+        такие же байты лежат в папке под другим путём${empty}. Удаление здесь ничего не потеряет.${sample}</div>`;
+    }
+    const parts = [];
+    if (r.only) parts.push(`<b>${nfiles(r.only)} (${bytes(r.only_bytes)}) — единственные экземпляры</b>:
+      таких байтов больше нигде в папке нет. Если удалить — они останутся только в
+      <code>.syncapp/trash</code>, 30 дней.`);
+    if (r.copied) parts.push(`У ${nfiles(r.copied)} есть копия в папке — их удаление ничего не потеряет.`);
+    if (r.unknown) parts.push(`${nfiles(r.unknown)} здесь уже нет — удалять нечего.`);
+    if (r.empty) parts.push(`${nfiles(r.empty)} пустые.`);
+    return `<div class="verdict ${r.only ? 'bad' : ''}">${parts.join(' ')}${sample}</div>`;
+  }
+  if (r.nothing_lost) {
+    return `<div class="verdict ok">Это перенос: у всех ${nfiles(r.copied)} те же байты лежат здесь под
+      другим путём${empty}. На второй машине их удаление ничего не потеряет.${sample}</div>`;
+  }
+  const parts = [];
+  if (r.only) parts.push(`<b>${nfiles(r.only)} удалены здесь по-настоящему</b>: таких байтов здесь
+    больше нигде нет, единственные копии сейчас на второй машине. Не нужны — разреши удаление на её
+    панели; нужны — верни их сюда.`);
+  if (r.copied) parts.push(`${nfiles(r.copied)} перенесены: те же байты лежат здесь под другим путём.`);
+  if (r.unknown) parts.push(`${nfiles(r.unknown)} не с чем сравнить: надгробие не помнит, что удалило, или файл здесь снова есть.`);
+  if (r.empty) parts.push(`${nfiles(r.empty)} пустые.`);
+  return `<div class="verdict ${r.only ? 'bad' : ''}">${parts.join(' ')}${sample}</div>`;
+}
+
+function heldWhere(r, side, all) {
+  const whole = side === 'here'
+    ? (r.common_live === r.total ? ' — папка целиком' : ` — ${num(r.total)} из ${nfiles(r.common_live)} в ней`)
+    : (r.common_live === 0 ? ' — здесь этой папки больше нет' : '');
+  const to = d => d === null || d === undefined ? '' : ` <span class="to">→ копии в ${dirIn(d)}</span>`;
+  const groups = r.groups || [];
+  // Одна группа, совпадающая с общей папкой, ничего не добавляет.
+  const worth = groups.length > 1 || (groups.length === 1 && groups[0].dir !== r.common);
+  // Куда переехала общая папка — только когда она и есть вся пачка. Если
+  // строк несколько, у каждой своё «куда», а общее про корень читается как
+  // «всё уехало в old», хотя без копии там часть файлов.
+  const lines = [`<div>Где: внутри ${dirOf(r.common)}${whole}${worth ? '' : to(r.common_moved_to)}</div>`];
+  if (worth) {
+    for (const g of groups) {
+      const of = side === 'here'
+        ? (g.live === g.files ? ' — вся папка' : ` из ${num(g.live)}`)
+        : (g.live === 0 ? ' — здесь её больше нет' : '');
+      const name = g.direct ? `файлы прямо в ${dirIn(g.dir)}` : dirOf(g.dir);
+      lines.push(`<div class="g">· ${name} — ${nfiles(g.files)}${of}${to(g.moved_to)}${
+        g.only ? ` <span style="color:var(--bad)">· ${num(g.only)} без копии</span>` : ''}</div>`);
+    }
+    if (r.more_groups) {
+      lines.push(`<div class="g to">· и ещё ${num(r.more_groups)} ${plural(r.more_groups, 'папка', 'папки', 'папок')}, ${nfiles(r.more_files)}${
+        all ? '' : ' — все в окне «показать файлы»'}</div>`);
+    }
+  }
+  return `<div class="where">${lines.join('')}</div>`;
+}
+
+function heldSummary(r, side, peer) {
+  if (!r || r.state === 'building') {
+    return '<div class="verdict">разбираю список: где эти файлы и есть ли у них копии…</div>';
+  }
+  if (r.state === 'failed') {
+    return `<div class="verdict bad">не удалось разобрать список: ${esc(r.error)}</div>`;
+  }
+  const q = 'peer=' + encodeURIComponent(peer) + '&side=' + side;
+  return heldVerdict(r, side) + heldWhere(r, side, false) + `
+    <div class="acts">
+      <button class="held-open" data-peer="${esc(peer)}" data-side="${side}">Показать файлы</button>
+      ${r.has_list ? `<a href="/held.txt?${q}" target="_blank">полный список (.txt)</a>` : ''}
+    </div>`;
+}
+
+// Окно со списком. Наполняется один раз при открытии: у одной пачки список
+// не меняется, а перерисовка раз в секунду сбрасывала бы прокрутку.
+async function openHeld(peer, side) {
+  $('hm-body').innerHTML = '<p class="what">загружаю…</p>';
+  $('hm-count').textContent = '';
+  $('heldmodal').classList.add('open');
+  let j;
+  try {
+    const r = await fetch('/held?peer=' + encodeURIComponent(peer) + '&side=' + side,
+      { cache: 'no-store' });
+    if (!r.ok) throw new Error(await r.text());
+    j = await r.json();
+  } catch (e) {
+    $('hm-body').innerHTML = `<p class="what">не вышло: ${esc(e.message || 'демон не отвечает')}</p>`;
+    return;
+  }
+  const r = j.report;
+  if (!r || r.state !== 'ready') {
+    $('hm-body').innerHTML = '<p class="what">список ещё разбирается — открой через пару секунд</p>';
+    return;
+  }
+  const count = j.deletions ?? r.total;
+  $('hm-count').textContent = nfiles(count) + (j.peer ? ' · ' + j.peer : '');
+  const what = side === 'here'
+    ? `<p class="what">Вторая машина просит удалить здесь эти файлы. Ничего не удалено, пока не
+       нажата кнопка под баннером. Первыми идут единственные экземпляры — таких байтов больше
+       нигде в папке нет; у остальных есть копия под другим путём, и их удаление ничего не
+       потеряет.</p>`
+    : `<p class="what">Это наши удаления, которые придержала вторая машина. Первыми идут удалённые
+       по-настоящему — их байтов здесь больше нигде нет, и единственные копии сейчас на второй
+       машине; у остальных те же байты лежат здесь под другим путём — это перенос.</p>`;
+  const rows = (r.files || []).map(f => {
+    const why = {
+      only: side === 'here' ? 'единственный экземпляр — больше нигде в папке нет'
+                            : 'удалён по-настоящему — здесь этих байтов больше нет',
+      copy: 'копия: ' + esc(f.copy || ''),
+      empty: 'пустой файл',
+      unknown: side === 'here' ? 'здесь его уже нет — удалять нечего' : 'не с чем сравнить',
+    }[f.standing] || '';
+    const size = f.size ? ' · ' + bytes(f.size) : '';
+    return `<div class="hf ${f.standing}"><div class="p">${esc(f.path)}</div>
+      <div class="s">${why}${size}</div></div>`;
+  }).join('');
+  const q = 'peer=' + encodeURIComponent(peer) + '&side=' + side;
+  const tail = (r.files || []).length < count
+    ? `<p class="what">показаны ${num((r.files || []).length)} из ${num(count)}${
+        r.has_list ? ` — все в <a href="/held.txt?${q}" target="_blank" style="color:var(--accent)">полном списке (.txt)</a>` : ''}</p>`
+    : '';
+  $('hm-body').innerHTML = what + heldVerdict(r, side) + heldWhere(r, side, true) + rows + tail;
+}
+
+function closeHeld() { $('heldmodal').classList.remove('open'); }
+$('hm-x').addEventListener('click', closeHeld);
+$('heldmodal').addEventListener('click', e => { if (e.target === $('heldmodal')) closeHeld(); });
 
 // Набранное в полях адреса и ответ демона на него, по пирам.
 //
@@ -511,6 +728,8 @@ $('peers').addEventListener('keydown', e => {
 $('peers').addEventListener('click', e => {
   const btn = e.target.closest('.addr-go');
   if (btn) { setAddr(btn.dataset.peer); return; }
+  const open = e.target.closest('.held-open');
+  if (open) { openHeld(open.dataset.peer, open.dataset.side); return; }
   const chip = e.target.closest('.open-conf');
   if (chip) { openConflicts = chip.dataset.peer; conflictModal(last); }
 });
@@ -533,6 +752,7 @@ $('modal').addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   closeConflicts();
+  closeHeld();
   $('picker').classList.remove('open');
 });
 
@@ -814,6 +1034,11 @@ function locateRender(lines, done) {
 }
 
 const cnt = n => n === null || n === undefined ? 'ничего' : num(n) + ' файлов';
+// Один файл: есть с таким размером — точным, в байтах, потому что разница
+// бывает в десяток байт, — удалён (осталась только запись об удалении) или
+// его там нет вовсе.
+const fileState = (n, b) => n === null || n === undefined ? 'нет'
+  : (n === 0 ? 'удалён' : num(b) + ' Б');
 
 async function locate() {
   if (locating) return;
@@ -837,8 +1062,14 @@ async function locate() {
     }
     for (const k of kids.slice(0, LOCATE_FANOUT)) {
       if (locateStop || refused) return;
-      if (k.name === '') { found.push({ path, direct: true, ours: k.ours, theirs: k.theirs }); continue; }
       const full = path ? path + '/' + k.name : k.name;
+      // Файл — это и есть ответ: глубже идти некуда.
+      if (k.file) {
+        found.push({ path: full, file: true, ours: k.ours, theirs: k.theirs,
+                     ob: k.ours_bytes, tb: k.theirs_bytes });
+        continue;
+      }
+      if (k.name === '') { found.push({ path, direct: true, ours: k.ours, theirs: k.theirs }); continue; }
       const before = found.length;
       if (depth + 1 < LOCATE_DEPTH && levels < LOCATE_LEVELS && k.ours !== null && k.theirs !== null) {
         await walk(full, depth + 1);
@@ -848,7 +1079,7 @@ async function locate() {
       if (found.length === before) found.push({ path: full, ours: k.ours, theirs: k.theirs });
     }
     if (kids.length > LOCATE_FANOUT) {
-      found.push({ path, why: `и ещё ${num(kids.length - LOCATE_FANOUT)} различающихся подпапок` });
+      found.push({ path, why: `и ещё ${num(kids.length - LOCATE_FANOUT)} различающихся мест` });
     }
   }
 
@@ -860,12 +1091,19 @@ async function locate() {
     lines.push('<div>различаются:</div>');
     for (const f of found) {
       const name = f.path || 'корень';
+      if (f.file) {
+        lines.push(`<div>· файл <b>${esc(name)}</b> — здесь ${fileState(f.ours, f.ob)},
+          там ${fileState(f.theirs, f.tb)}</div>`);
+        continue;
+      }
       lines.push(`<div>· <b>${esc(name)}</b>${f.why ? ' — ' + esc(f.why)
         : (f.direct ? ' — файлы прямо в ней: ' : ' — ') + `здесь ${cnt(f.ours)}, там ${cnt(f.theirs)}`}</div>`);
     }
     lines.push(`<small>если в такую папку что-то пишет прямо сейчас — база, логи, кэш, —
       синхронизация её не сведёт никогда: добавь её в <code>.syncignore</code> в корне папки,
-      обе машины перечитают правила сами. Если это твои файлы — нажми «Синхронизировать»</small>`);
+      обе машины перечитают правила сами. Если это твои файлы — нажми «Синхронизировать»:
+      файл, который правили на обеих машинах, станет конфликтом, и проигравшая версия
+      останется в <code>.syncapp/conflicts</code></small>`);
   }
   if (refused) lines.push(`<div class="diff">остановлено: ${esc(refused)}</div>`);
   else if (locateStop) lines.push('<div>остановлено</div>');

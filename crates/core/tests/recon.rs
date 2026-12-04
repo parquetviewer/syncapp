@@ -23,7 +23,7 @@ fn meta(seed: u64) -> FileMeta {
         size: seed,
         mtime_ns: seed as i64,
         file_id: seed,
-        content_hash,
+        content_hash: syncapp_core::index::ContentHash::from_stored(content_hash),
         version: 1,
         generation: 1,
         flags: 0,
@@ -68,11 +68,11 @@ fn the_fingerprint_does_not_care_about_order() {
 
     let mut forward = Fingerprint::ZERO;
     for (p, s) in items {
-        forward.add(Fingerprint::of(p, &meta(s).content_hash));
+        forward.add(Fingerprint::of(p, &meta(s).claim()));
     }
     let mut backward = Fingerprint::ZERO;
     for (p, s) in items.iter().rev() {
-        backward.add(Fingerprint::of(p, &meta(*s).content_hash));
+        backward.add(Fingerprint::of(p, &meta(*s).claim()));
     }
     assert_eq!(forward, backward);
 }
@@ -82,7 +82,7 @@ fn the_fingerprint_does_not_care_about_order() {
 /// well. Addition has no such blind spot.
 #[test]
 fn a_duplicate_entry_changes_the_fingerprint() {
-    let one = Fingerprint::of("a", &meta(1).content_hash);
+    let one = Fingerprint::of("a", &meta(1).claim());
     let mut twice = Fingerprint::ZERO;
     twice.add(one);
     twice.add(one);
@@ -92,9 +92,9 @@ fn a_duplicate_entry_changes_the_fingerprint() {
 
 #[test]
 fn content_and_path_both_matter() {
-    let a = Fingerprint::of("same/path", &meta(1).content_hash);
-    let b = Fingerprint::of("same/path", &meta(2).content_hash);
-    let c = Fingerprint::of("other/path", &meta(1).content_hash);
+    let a = Fingerprint::of("same/path", &meta(1).claim());
+    let b = Fingerprint::of("same/path", &meta(2).claim());
+    let c = Fingerprint::of("other/path", &meta(1).claim());
     assert_ne!(a, b, "different content produced the same fingerprint");
     assert_ne!(a, c, "different path produced the same fingerprint");
 }

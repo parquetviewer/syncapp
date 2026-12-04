@@ -4,7 +4,7 @@
 //! silently keeping the wrong file — the failure mode that destroys trust in a
 //! sync tool faster than any crash.
 
-use syncapp_core::index::Hash;
+use syncapp_core::index::{Claim, ContentHash};
 use syncapp_core::net::PeerId;
 use syncapp_core::versions::{Order, Resolution, Side, VersionVector, quarantine_path, resolve};
 
@@ -12,8 +12,12 @@ fn dev(n: u8) -> PeerId {
     PeerId::synthetic(n)
 }
 
-fn hash(n: u8) -> Hash {
-    [n; 32]
+fn hash(n: u8) -> Claim {
+    Claim::Live(content(n))
+}
+
+fn content(n: u8) -> ContentHash {
+    ContentHash::from_stored([n; 32])
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +229,7 @@ fn equal_histories_with_different_bytes_still_conflict() {
 #[test]
 fn the_loser_is_quarantined_outside_the_folder() {
     let root = std::path::Path::new("/sync/photos");
-    let p = quarantine_path(root, "trips/2024/beach.jpg", &hash(0xAB));
+    let p = quarantine_path(root, "trips/2024/beach.jpg", &content(0xAB));
 
     assert!(p.starts_with(root.join(".syncapp").join("conflicts")));
     let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -234,6 +238,6 @@ fn the_loser_is_quarantined_outside_the_folder() {
     assert!(name.starts_with("trips_2024_beach.jpg"));
     assert!(name.contains("abab"));
 
-    let other = quarantine_path(root, "trips/2024/beach.jpg", &hash(0xCD));
+    let other = quarantine_path(root, "trips/2024/beach.jpg", &content(0xCD));
     assert_ne!(p, other, "two different versions shared a quarantine slot");
 }

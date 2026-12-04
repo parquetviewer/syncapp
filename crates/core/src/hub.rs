@@ -24,12 +24,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::fs::FileSystem;
 use crate::index::{FolderId, Index};
 use crate::net::{PeerId, Transport};
-use crate::safety::DeletionGuard;
-use crate::session::{CONFLICT_SAMPLE, Error, Result, Session, SessionStats};
+use crate::safety::{DeletionGuard, DeletionSet};
+use crate::session::{CONFLICT_SAMPLE, ConflictNote, Error, Result, Session, SessionStats};
 use crate::wire::Frame;
 
 /// What the hub has seen across every session it has run.
@@ -44,6 +45,29 @@ pub struct HubStats {
     pub frames_routed: u64,
     /// Aggregated from every finished or replaced session.
     pub totals: SessionStats,
+}
+
+/// Paths where the same two versions met in conflict in `before` and again in
+/// `now` — two syncs running.
+///
+/// A real conflict is two people's edits meeting once: the rule picks a
+/// winner, the loser is set aside, and both machines hold the winner. The same
+/// pair meeting again means that did not happen — one side never applied the
+/// verdict — and no amount of syncing will change it. That is what the live
+/// pair did for four hours over one 68 KB file, counting a fresh conflict every
+/// fifteen minutes while the panel said only that the folders differed. Said
+/// out loud now, with the path, because it is never the user's to fix by
+/// syncing again: it is a defect in this engine, or a file something keeps from
+/// being replaced.
+pub fn repeated_conflicts(before: &[ConflictNote], now: &[ConflictNote]) -> Vec<String> {
+    now.iter()
+        .filter(|n| {
+            before
+                .iter()
+                .any(|b| b.path == n.path && b.ours == n.ours && b.theirs == n.theirs)
+        })
+        .map(|n| n.path.clone())
+        .collect()
 }
 
 /// Folds one session's counters into a running total.
@@ -89,6 +113,11 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
     }
     into.recon_done = s.recon_done;
     into.quarantined += s.quarantined;
+    for p in &s.repeated_conflicts {
+        if !into.repeated_conflicts.contains(p) && into.repeated_conflicts.len() < CONFLICT_SAMPLE {
+            into.repeated_conflicts.push(p.clone());
+        }
+    }
     into.refused_incoming += s.refused_incoming;
     // Not summed but carried: it is the peer's folder size, the same answer
     // every session gets, so adding them would multiply it by the session count.
@@ -108,8 +137,29 @@ pub struct HeldBatch {
     pub peer: PeerId,
     /// The guard's own words.
     pub reason: String,
-    /// How many deletions were refused — the number an approval is of.
+    /// How many deletions were refused.
     pub deletions: u64,
+    /// Which, sorted: what a person needs in front of them to answer.
+    pub paths: Vec<String>,
+    /// Names exactly these paths. An approval quotes it back — see
+    /// [`Hub::allow_deletions`] — so what is approved is what was shown.
+    pub id: u64,
+}
+
+impl HeldBatch {
+    fn new(peer: PeerId, reason: &str, deletions: u64, paths: &[String]) -> (Self, DeletionSet) {
+        let mut paths = paths.to_vec();
+        paths.sort_unstable();
+        let set = DeletionSet::new(paths.iter().map(String::as_str));
+        let batch = HeldBatch {
+            peer,
+            reason: reason.to_string(),
+            deletions,
+            paths,
+            id: set.id(),
+        };
+        (batch, set)
+    }
 }
 
 /// One folder's sessions across a mesh.
@@ -119,17 +169,26 @@ pub struct Hub<'a, F: FileSystem> {
     folder: FolderId,
     root: PathBuf,
     guard: DeletionGuard,
-    /// A looser guard for one peer, given by a human who looked at a held
-    /// batch and said it is meant. See [`Hub::allow_deletions`].
-    approved: HashMap<PeerId, DeletionGuard>,
+    /// The batch of each peer's deletions most recently reported as held:
+    /// the only thing an approval can name.
+    offered: HashMap<PeerId, Arc<DeletionSet>>,
+    /// A batch a human read and said is meant, waiting for the session that
+    /// applies it. See [`Hub::allow_deletions`].
+    approved: HashMap<PeerId, Arc<DeletionSet>>,
     /// Every session this hub opens serves without receiving. See
     /// [`Session::send_only`].
     send_only: bool,
+    /// This machine, for the sessions' own look at the disk. See
+    /// [`Session::device`].
+    device: Option<PeerId>,
     sessions: HashMap<PeerId, Session<'a, F>>,
     /// Everything retired sessions with each peer added up to. What a panel
     /// shows, because the *current* session with a converged peer is a fresh
     /// no-op whose counters are all zero.
     per_peer: HashMap<PeerId, SessionStats>,
+    /// The conflicts the last sync with each peer met, for telling a conflict
+    /// from one that keeps coming back. See [`repeated_conflicts`].
+    last_conflicts: HashMap<PeerId, Vec<ConflictNote>>,
     /// Batches sessions held, kept after the session is gone so a human can be
     /// told — and asked.
     held: Vec<HeldBatch>,
@@ -137,7 +196,9 @@ pub struct Hub<'a, F: FileSystem> {
     /// retiring that session does not report it again. A person who approved
     /// a batch and then saw the same banner return — raised by the retirement
     /// of the very session they approved past — would reasonably conclude
-    /// the button had not worked.
+    /// the button had not worked. Keyed on the reason, which names the count:
+    /// within one session the held paths only grow, so a new count is a new
+    /// batch and the same count is the same one.
     reported: HashMap<PeerId, String>,
     stats: HubStats,
 }
@@ -150,10 +211,13 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             folder,
             root: root.into(),
             guard: DeletionGuard::default(),
+            offered: HashMap::new(),
             approved: HashMap::new(),
             send_only: false,
+            device: None,
             sessions: HashMap::new(),
             per_peer: HashMap::new(),
+            last_conflicts: HashMap::new(),
             held: Vec::new(),
             reported: HashMap::new(),
             stats: HubStats::default(),
@@ -171,50 +235,64 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         self
     }
 
+    /// This machine's device id, handed to every session. See
+    /// [`Session::device`].
+    pub fn device(mut self, device: PeerId) -> Self {
+        self.device = Some(device);
+        self
+    }
+
     fn fresh_session_for(&self, peer: &PeerId) -> Session<'a, F> {
-        let guard = self.approved.get(peer).copied().unwrap_or(self.guard);
-        let s =
-            Session::new(self.fs, self.index, self.folder, self.root.clone()).deletion_guard(guard);
+        let mut s = Session::new(self.fs, self.index, self.folder, self.root.clone())
+            .deletion_guard(self.guard);
+        if let Some(set) = self.approved.get(peer) {
+            s = s.approved_deletions(Arc::clone(set));
+        }
+        if let Some(device) = self.device {
+            s = s.device(device);
+        }
         if self.send_only { s.send_only() } else { s }
     }
 
-    /// Lets the next session with `peer` apply up to `deletions` of its
-    /// deletions without the guard holding them: a human has looked at the
-    /// batch it refused and said this one is meant.
+    /// Lets the next session with `peer` apply the held batch named `id`,
+    /// whatever the guard makes of it: a human has read that batch and said
+    /// it is meant. Returns how many paths it covers, or `None` when `id` is
+    /// not the batch this hub last reported for that peer — the list changed
+    /// while it was on the screen, and the person has to look again.
     ///
-    /// Bounded by that number rather than switched off, because the approval
-    /// is of *this* deletion and not of whatever the peer asks for next — the
-    /// brake it lifts is the one against a folder being emptied by accident,
-    /// and "I meant to delete these ten thousand" says nothing about the next
-    /// hundred thousand. Spent by the session that deletes under it; a batch
-    /// that has grown since is held again, with the new figure, for the same
-    /// answer. The last approval given is the one that counts.
-    pub fn allow_deletions(&mut self, peer: PeerId, deletions: u64) {
-        self.approved
-            .insert(peer, DeletionGuard::new(deletions.saturating_add(1), 1.1));
+    /// Bounded to exactly those paths rather than switched off, because the
+    /// approval is of *this* deletion and not of whatever the peer asks for
+    /// next. A deletion outside the batch is judged by the guard as though no
+    /// approval existed, and "I meant to delete these ten thousand" says
+    /// nothing about the next hundred thousand. Spent by the session that
+    /// deletes under it.
+    pub fn allow_deletions(&mut self, peer: PeerId, id: u64) -> Option<u64> {
+        let set = self.offered.get(&peer).filter(|s| s.id() == id)?;
+        let n = set.len() as u64;
+        self.approved.insert(peer, Arc::clone(set));
+        Some(n)
     }
 
     /// How many deletions the next session with `peer` may apply unasked,
     /// when a held batch has been approved and no session has spent it yet.
     pub fn allowed_deletions(&self, peer: &PeerId) -> Option<u64> {
-        self.approved.get(peer).map(|g| g.max_files - 1)
+        self.approved.get(peer).map(|s| s.len() as u64)
     }
 
     /// Spends the approval the session with `peer` ran under, once that
     /// session has deleted something with it.
     ///
-    /// Only that session, and only if it deleted: the session that *held* a
-    /// batch also applied every batch before the one it refused, and spending
-    /// the approval on it — at the moment the approved session replaces it —
-    /// would leave nothing for the session the approval was given to.
+    /// Only that session, and only if it deleted something the approval
+    /// covered: a session that predates the approval, or one aimed at a
+    /// subfolder the batch is not in, would otherwise use it up on deletions
+    /// that needed no approval and leave the batch it was given for held.
     fn spend_approval(&mut self, peer: &PeerId) {
         let Some(given) = self.approved.get(peer) else {
             return;
         };
-        let used_it = self
-            .sessions
-            .get(peer)
-            .is_some_and(|s| s.guard() == *given && s.stats().deletions_applied > 0);
+        let used_it = self.sessions.get(peer).is_some_and(|s| {
+            s.approval().is_some_and(|a| Arc::ptr_eq(a, given)) && s.approved_applied() > 0
+        });
         if used_it {
             self.approved.remove(peer);
         }
@@ -462,33 +540,56 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     /// deliberate: the daemon reports each hold once, loudly, rather than
     /// re-reporting forever.
     pub fn drain_held(&mut self) -> Vec<HeldBatch> {
-        let live: Vec<HeldBatch> = self
+        let live: Vec<(HeldBatch, DeletionSet)> = self
             .sessions
             .iter()
-            .filter_map(|(peer, s)| {
-                s.held_reason().map(|reason| HeldBatch {
-                    peer: *peer,
-                    reason: reason.to_string(),
-                    deletions: s.stats().deletions_held,
-                })
-            })
             // Reported once per state of the hold: again if the count has
             // grown since — the reason names the count — and not otherwise.
-            .filter(|b| self.reported.get(&b.peer) != Some(&b.reason))
+            // Checked before the batch is built, because this runs every tick
+            // and building one sorts and hashes every path in it.
+            .filter(|(peer, s)| {
+                s.held_reason()
+                    .is_some_and(|r| self.reported.get(*peer).map(String::as_str) != Some(r))
+            })
+            .map(|(peer, s)| {
+                HeldBatch::new(
+                    *peer,
+                    s.held_reason().unwrap_or_default(),
+                    s.stats().deletions_held,
+                    s.held_paths(),
+                )
+            })
             .collect();
-        for batch in live {
+        for (batch, set) in live {
             self.reported.insert(batch.peer, batch.reason.clone());
-            self.note_hold(batch);
+            self.note_hold(batch, set);
         }
         std::mem::take(&mut self.held)
     }
 
-    /// One entry per situation, not per session that ran into it.
-    fn note_hold(&mut self, batch: HeldBatch) {
+    /// One entry per situation, not per session that ran into it — and none
+    /// for a batch already approved and waiting to be applied. A session
+    /// that started before the approval holds the same batch once more; the
+    /// person who just approved it should not see the banner come back.
+    fn note_hold(&mut self, batch: HeldBatch, set: DeletionSet) {
+        if self
+            .approved
+            .get(&batch.peer)
+            .is_some_and(|a| a.id() == batch.id)
+        {
+            return;
+        }
+        // A different batch from the same peer voids an approval nothing has
+        // used: the person said yes to files the peer no longer asks about in
+        // that form, and an answer left lying around would wave those files
+        // through the next time they came up — perhaps after being restored
+        // on purpose.
+        self.approved.remove(&batch.peer);
+        self.offered.insert(batch.peer, Arc::new(set));
         if !self
             .held
             .iter()
-            .any(|h| h.peer == batch.peer && h.reason == batch.reason)
+            .any(|h| h.peer == batch.peer && h.id == batch.id)
         {
             self.held.push(batch);
         }
@@ -499,7 +600,21 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         self.spend_approval(peer);
         let already = self.reported.remove(peer);
         if let Some(old) = self.sessions.remove(peer) {
-            let stats = old.stats();
+            let mut stats = old.stats();
+            // Only a session that reconciled is a sync; a check or a search
+            // compares summaries and meets no versions at all.
+            //
+            // And only one that finished counts as the sync before: a session
+            // cut off part-way can leave a conflict for the next one to settle,
+            // and meeting it there is the conflict being settled, not stuck.
+            if stats.recon_done {
+                let before = self.last_conflicts.remove(peer).unwrap_or_default();
+                stats.repeated_conflicts = repeated_conflicts(&before, &stats.conflict_paths);
+                if old.is_done() {
+                    self.last_conflicts
+                        .insert(*peer, stats.conflict_paths.clone());
+                }
+            }
             accumulate(&mut self.stats.totals, &stats);
             accumulate(self.per_peer.entry(*peer).or_default(), &stats);
             // A hold that `drain_held` has not handed out yet — the session
@@ -507,11 +622,9 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             if let Some(reason) = old.held_reason()
                 && already.as_deref() != Some(reason)
             {
-                self.note_hold(HeldBatch {
-                    peer: *peer,
-                    reason: reason.to_string(),
-                    deletions: stats.deletions_held,
-                });
+                let (batch, set) =
+                    HeldBatch::new(*peer, reason, stats.deletions_held, old.held_paths());
+                self.note_hold(batch, set);
             }
         }
     }

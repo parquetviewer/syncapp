@@ -108,6 +108,76 @@ impl DeletionGuard {
     }
 }
 
+/// The exact paths of a held batch, as something an approval can name.
+///
+/// An approval used to be a count — "the next session may delete up to N" —
+/// and a count is not a batch. A person who read a list of eleven thousand
+/// files and said yes has approved *those* files; a peer whose deletions had
+/// meanwhile become different files of the same number would have been waved
+/// through on an answer to a question nobody was asked. So the batch is named
+/// exactly, and whatever lies outside it is judged by the guard as though no
+/// approval existed.
+///
+/// Kept as 64-bit keys rather than paths. The set lives as long as the hold
+/// does — days, on a machine nobody is looking at — and the hold this matters
+/// most for, a wiped folder, is two hundred megabytes of paths and sixteen of
+/// keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletionSet {
+    /// Sorted and deduplicated, for `binary_search`.
+    keys: Vec<u64>,
+    id: u64,
+}
+
+impl DeletionSet {
+    pub fn new<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut keys: Vec<u64> = paths.into_iter().map(path_key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut h = blake3::Hasher::new();
+        for k in &keys {
+            h.update(&k.to_le_bytes());
+        }
+        Self {
+            keys,
+            id: first_u64(h.finalize().as_bytes()),
+        }
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.keys.binary_search(&path_key(path)).is_ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Names this batch and no other: the same paths give the same id on
+    /// every run, and any difference in them gives a different one. What the
+    /// panel quotes back when a person approves, so the batch approved is the
+    /// batch that was on their screen.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Blake3 rather than the standard hasher: the key has to be the same in
+/// every process, because the id built from it crosses from the daemon to a
+/// page and back.
+fn path_key(path: &str) -> u64 {
+    first_u64(blake3::hash(path.as_bytes()).as_bytes())
+}
+
+fn first_u64(bytes: &[u8; 32]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(b)
+}
+
 // ---------------------------------------------------------------------------
 // The net
 // ---------------------------------------------------------------------------
@@ -179,33 +249,25 @@ impl Trash {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let flat = rel.replace(['/', '\\'], "_");
-        let target = self.root.join(format!("{stamp:013}.{flat}"));
-
-        // Copied a chunk at a time — a deleted 20 GiB file must not become a
-        // 20 GiB allocation on its way to the trash — and written through the
-        // applier's primitives: a trash entry that is not durable is a trash
-        // entry that will not be there after the crash that made you want it.
-        const CHUNK: usize = 4 * 1024 * 1024;
-        let mut h = fs.create(&target)?;
-        let mut offset = 0u64;
-        loop {
-            let chunk = match fs.read_at(&source, offset, CHUNK) {
-                Ok(c) => c,
-                // Vanished mid-copy: keep the prefix; better than nothing.
-                Err(e) if e.is_not_found() => break,
-                Err(e) => return Err(e),
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            offset += chunk.len() as u64;
-            fs.write_all(&mut h, &chunk)?;
+        // Room left for the stamp in front and a collision suffix behind,
+        // under the 255 a file system allows.
+        let name = format!("{stamp:013}.{}", crate::util::flat_name(rel, 200));
+        // Two deletions in the same millisecond whose paths flatten alike —
+        // `a/b_c` and `a_b/c` — must not land on one name, or the second
+        // replaces the first and the trash keeps one of two files.
+        let mut target = self.root.join(&name);
+        let mut n = 1u32;
+        while fs.exists(&target) {
+            target = self.root.join(format!("{name}~{n}"));
+            n += 1;
         }
-        fs.flush_file(&h)?;
-        fs.barrier(&h)?;
-        fs.close(h)?;
-        fs.sync_dir(&self.root)?;
+
+        // A chunk at a time, and durable before the original goes: a trash
+        // entry that is not durable is a trash entry that will not be there
+        // after the crash that made you want it.
+        if !crate::fs::copy_durably(fs, &source, &target)? {
+            return Ok(false);
+        }
 
         match fs.remove(&source) {
             Ok(()) => {}

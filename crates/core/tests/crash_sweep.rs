@@ -209,3 +209,65 @@ fn atomic_replace_is_not_durable_until_sync_dir() {
     let after = fs.after_crash();
     assert_eq!(after.read(&target).unwrap(), b"new");
 }
+
+/// A conflict's losing copy goes to the quarantine, and then the winner takes
+/// its name. At every crash point in that sequence the losing bytes have to be
+/// whole somewhere — still under the original name, or in the quarantine —
+/// because "nothing is lost to a conflict" is the promise the quarantine makes.
+///
+/// The copy used to go through the unflushed writes that partial transfers
+/// use, and its name was never synced: the winner's batch made its own rename
+/// durable and nothing ever did the same for the quarantine. A power cut any
+/// time after that left neither copy — which is why the sweep runs one past
+/// the last operation, the crash that comes once everything has "finished".
+#[test]
+fn a_quarantined_loser_survives_every_crash_point() {
+    let loser = vec![b'L'; 9000];
+    let winner = vec![b'W'; 5000];
+    let root = Path::new(ROOT);
+    let original = root.join("f.bin");
+    let quarantine = root.join(".syncapp").join("conflicts").join("f.bin.aaaaaa");
+
+    let setup = |fs: &SimFs| -> bool {
+        fs.create_dir_all(root).is_ok()
+            && Applier::flat(fs, ROOT, BATCH)
+                .write_batch(&[FileSpec::new("f.bin", loser.clone())])
+                .is_ok()
+    };
+    let work = |fs: &SimFs| {
+        let _ = syncapp_core::fs::copy_durably(fs, &original, &quarantine).and_then(|_| {
+            Applier::flat(fs, ROOT, BATCH).write_batch(&[FileSpec::new("f.bin", winner.clone())])
+        });
+    };
+
+    let probe = SimFs::new();
+    assert!(setup(&probe));
+    let start = probe.ops();
+    work(&probe);
+    let end = probe.ops();
+    assert_eq!(
+        probe.read(&original).unwrap(),
+        winner,
+        "the clean run did not finish"
+    );
+
+    for n in start..=end {
+        for tear in [TearMode::Whole, TearMode::Sectors] {
+            let fs = SimFs::with_crash(CrashPoint::At(n)).tear_mode(tear);
+            assert!(
+                setup(&fs),
+                "crash_at={n}: the setup is before the crash point"
+            );
+            work(&fs);
+            let after = fs.after_crash();
+            let here = after.read(&original).ok();
+            let aside = after.read(&quarantine).ok();
+            assert!(
+                here.as_deref() == Some(&loser[..]) || aside.as_deref() == Some(&loser[..]),
+                "crash_at={n} ({tear:?}): the losing version is gone — original holds {:?} bytes, quarantine {:?}",
+                here.map(|b| b.len()),
+                aside.map(|b| b.len()),
+            );
+        }
+    }
+}

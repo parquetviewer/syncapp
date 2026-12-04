@@ -52,6 +52,8 @@ const EV_USER_DROPPED: u32 = 0x0000_0002;
 const EV_KERNEL_DROPPED: u32 = 0x0000_0004;
 const EV_EVENT_IDS_WRAPPED: u32 = 0x0000_0008;
 const EV_HISTORY_DONE: u32 = 0x0000_0010;
+const EV_ITEM_REMOVED: u32 = 0x0000_0200;
+const EV_ITEM_RENAMED: u32 = 0x0000_0800;
 const EV_ITEM_IS_DIR: u32 = 0x0002_0000;
 
 /// Everything the callback touches. Kept as small as possible: the callback's
@@ -59,6 +61,9 @@ const EV_ITEM_IS_DIR: u32 = 0x0002_0000;
 #[derive(Default)]
 struct Shared {
     paths: BTreeSet<String>,
+    /// Directories renamed or removed, by either of their names. See
+    /// [`Changes::trees`].
+    trees: BTreeSet<String>,
     records: u64,
     must_rescan: bool,
     last_id: u64,
@@ -79,14 +84,24 @@ impl Shared {
         {
             self.must_rescan = true;
             self.paths.clear();
+            self.trees.clear();
             return;
         }
         if self.must_rescan {
             return;
         }
-        // Directories are reported alongside their contents; the files inside
-        // produce their own events.
         if flags & EV_ITEM_IS_DIR != 0 {
+            // A directory that was renamed or moved arrives as one event per
+            // name and nothing for the files inside it, whose own entries were
+            // never touched. Both names go to the consumer: the one that
+            // exists is walked, the one that does not takes its subtree out of
+            // the index. Any other directory event is about the directory, and
+            // its contents report themselves.
+            if flags & (EV_ITEM_RENAMED | EV_ITEM_REMOVED) != 0
+                && let Some(rel) = relative(&self.root, Path::new(path))
+            {
+                self.trees.insert(rel);
+            }
             return;
         }
         if let Some(rel) = relative(&self.root, Path::new(path)) {
@@ -308,6 +323,7 @@ impl Watcher for FsEventsWatcher {
             // finds nothing, and removes the entry. Only Windows has to go
             // through a directory, because only there is the name unrecoverable.
             dirs: Default::default(),
+            trees: std::mem::take(&mut guard.trees),
             needs_rescan: std::mem::take(&mut guard.must_rescan),
             records: std::mem::take(&mut guard.records),
         };

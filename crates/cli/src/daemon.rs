@@ -28,13 +28,14 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 
 use syncapp_core::fs::RealFs;
+use syncapp_core::held::Side;
 use syncapp_core::hub::Hub;
 use syncapp_core::identity::Identity;
 use syncapp_core::index::{FolderId, Index};
 use syncapp_core::net::PeerId;
-use syncapp_core::net::discovery::Discovery;
+use syncapp_core::net::discovery::{Discovery, moved_to};
 use syncapp_core::net::quic::QuicNode;
-use syncapp_core::scanner::{ScanEntry, Scanner};
+use syncapp_core::scanner::Scanner;
 use syncapp_core::util::human_count;
 use syncapp_core::walk;
 use syncapp_core::watcher::Watcher;
@@ -275,8 +276,12 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // ---- index, and the sweeps that run at every start ---------------------
     let fstate = folder_state(&state, &root);
     std::fs::create_dir_all(&fstate)?;
-    let index = Index::open_default(&fstate.join("index.redb"))
-        .map_err(|e| anyhow::anyhow!("opening index: {e}"))?;
+    // Shared, because a held batch's report reads it from a thread of its own
+    // — see `crate::held` for why that may not happen on the loop.
+    let index = Arc::new(
+        Index::open_default(&fstate.join("index.redb"))
+            .map_err(|e| anyhow::anyhow!("opening index: {e}"))?,
+    );
 
     let ttl = syncapp_core::index::DEFAULT_TOMBSTONE_TTL;
     let cutoff = syncapp_core::index::now_ns() - ttl.as_nanos() as i64;
@@ -319,6 +324,29 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         println!(
             "  cleaned       {} cached-bytecode entries; caches stay machine-local now",
             human_count(stray_caches)
+        );
+    }
+
+    // Intents left by a receive that died before recording what it wrote. The
+    // scan that follows finishes the ones whose bytes did land; these are the
+    // rest, which match nothing on disk and are inert — but each keeps the
+    // per-path intent lookup switched on for every later scan, so they do not
+    // get to accumulate.
+    //
+    // A week, not an hour: the common interruption here is the machine being
+    // switched off for the night, and an hour would expire the intent in the
+    // small hours and hand the next morning's scan the very phantom edit this
+    // exists to prevent. A stale intent is harmless by construction — it is
+    // honoured only when the bytes on disk hash to exactly what it declared,
+    // which is the same content, which is the answer either way.
+    const INTENT_TTL_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+    let stale_intents = index
+        .sweep_intents(folder, syncapp_core::index::now_ns() - INTENT_TTL_NS)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if stale_intents > 0 {
+        println!(
+            "  intents       {} unfinished receives dropped",
+            human_count(stale_intents)
         );
     }
 
@@ -414,7 +442,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     println!();
 
     // ---- the loop ------------------------------------------------------------
-    let mut hub = Hub::new(&fs, &index, folder, &root);
+    let mut hub = Hub::new(&fs, &index, folder, &root).device(me.id());
     if a.send_only {
         hub = hub.send_only();
         println!("  SEND-ONLY     serving this folder; nothing from a peer is applied to it");
@@ -497,9 +525,23 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // already in flight — measured live as the peer answering 300 ms before
     // the axe fell. The connection dies on the second strike.
     let mut strikes: HashMap<PeerId, u32> = HashMap::new();
-    // What each peer was last known to be holding of ours, so the event tail
-    // says so once per change rather than once per tick.
-    let mut told_held: HashMap<PeerId, Option<u64>> = HashMap::new();
+    // Peers whose last session never heard a frame, with how many frames we had
+    // ever had from them at that moment. Comparing against the count rather
+    // than clearing a flag means any later frame, on any session and however
+    // short, ends the silence.
+    let mut gone_quiet: HashMap<PeerId, u64> = HashMap::new();
+    // Which batch of ours each peer was last said to be holding, so the event
+    // tail says so once per batch rather than once per tick or per sync.
+    let mut told_held: HashMap<PeerId, u64> = HashMap::new();
+    // Reports on held batches come back from their own threads through here.
+    let (report_tx, report_rx) = std::sync::mpsc::channel::<crate::held::Done>();
+    // Per peer, the batch of ours it holds and where that batch's report
+    // stands. Keyed by the batch id, so a retry session announcing the same
+    // batch again does not start the same report again.
+    let mut peer_reports: HashMap<PeerId, (u64, crate::panel::Report)> = HashMap::new();
+    // Deletions sessions have applied, summed over peers, as of the last time
+    // the panel's counts were refreshed for them.
+    let mut deletions_seen = 0u64;
     // The last verdict seen per peer, so a new one can be stamped with the
     // time it landed — whichever side asked. Stamping only when this side
     // asked showed a check the peer ran under the time of one this side ran
@@ -769,23 +811,25 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         if last_sweep.elapsed() >= sweep_every {
             last_sweep = Instant::now();
             let before = index.count(folder).unwrap_or(0);
-            match {
-                let rules = folder_rules(&root);
-                Scanner::new(&index, folder)
-                    .device(me.id())
-                    .rules(rules.clone())
-                    .scan(walk::walk_with(&root, 0, rules), |e| {
-                        walk::hash_file(&root, e)
-                    })
-            } {
+            let rules = folder_rules(&root);
+            let swept = Scanner::new(&index, folder)
+                .device(me.id())
+                .rules(rules.clone())
+                .scan(walk::walk_with(&root, 0, rules), |e| {
+                    walk::hash_file(&root, e)
+                });
+            match swept {
                 Ok(st) => {
                     let after = index.count(folder).unwrap_or(0);
                     if st.deleted > 0 || after != before {
                         println!("  swept         {} stale entries", human_count(st.deleted));
                         owed.extend(paired.iter().copied());
+                        let bytes = index.total_bytes(folder).unwrap_or(0);
+                        let tombstones = index.count_tombstones(folder).unwrap_or(0);
                         let mut sp = status.lock().unwrap();
                         sp.files = after;
-                        sp.tombstones = index.count_tombstones(folder).unwrap_or(0);
+                        sp.bytes = bytes;
+                        sp.tombstones = tombstones;
                         sp.event(format!(
                             "сверка с диском: убрано {} записей о несуществующих файлах",
                             human_count(st.deleted)
@@ -862,6 +906,31 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                     "{}: сессия зависла без ответа, открываю новую",
                     peer_label(&names, peer)
                 ));
+                if deaf {
+                    gone_quiet.insert(*peer, t.frames_in);
+                    // The one case discovery may overrule a typed address: it
+                    // has stopped answering and the peer is announcing another.
+                    if pinned.contains(peer)
+                        && let Some(old) = addresses.get(peer).copied()
+                        && let Some(new) = moved_to(old, &discovery.announced(peer))
+                    {
+                        // Cached connections point at the old address.
+                        node.forget(*peer);
+                        node.add_peer(*peer, new);
+                        addresses.insert(*peer, new);
+                        strikes.remove(peer);
+                        gone_quiet.remove(peer);
+                        // The press went to the old address, and still stands.
+                        if verify_after.is_some() {
+                            requested.insert(*peer);
+                        }
+                        println!("  peer          {} moved {old} -> {new}", peer.short());
+                        status.lock().unwrap().event(format!(
+                            "{}: адрес {old} молчит, в сети он на {new} — перехожу туда",
+                            peer_label(&names, peer)
+                        ));
+                    }
+                }
             }
         }
 
@@ -897,34 +966,46 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             }
             // A held batch approved from the page. Looked up in what this
             // daemon reported rather than trusted from the request, and lifted
-            // by exactly that much: the guard stays a brake against the next
-            // accident.
-            if let Some(peer_hex) = st.approve_deletions.take()
+            // for exactly those files: the guard stays a brake against the
+            // next accident.
+            if let Some((peer_hex, batch)) = st.approve_deletions.take()
                 && let Some(id) = PeerId::from_hex(&peer_hex)
-                && let Some(pos) = st.held.iter().position(|h| h.peer_id == peer_hex)
+                && let Some(pos) = st
+                    .held
+                    .iter()
+                    .position(|h| h.peer_id == peer_hex && h.id == batch)
             {
-                let alert = st.held.remove(pos);
-                hub.allow_deletions(id, alert.deletions);
-                println!(
-                    "  approved      {} deletions from {} — the next session applies them",
-                    human_count(alert.deletions),
-                    id.short()
-                );
-                st.event(format!(
-                    "разрешено {} удалений от {} — применю при следующей синхронизации",
-                    human_count(alert.deletions),
-                    alert.peer
-                ));
-                // Applied by a session, so one is asked for the way the button
-                // asks — which is what makes it happen on a daemon that only
-                // listens. Should the dial fail, the approval waits for the
-                // next session the peer opens.
-                st.pending = true;
-                st.verifying = true;
-                sync_scope = String::new();
-                verify_after = Some(String::new());
-                owed.insert(id);
-                requested.insert(id);
+                match hub.allow_deletions(id, batch) {
+                    Some(n) => {
+                        let alert = st.held.remove(pos);
+                        println!(
+                            "  approved      {} deletions from {} — the next session applies them",
+                            human_count(n),
+                            id.short()
+                        );
+                        st.event(format!(
+                            "разрешено {} удалений от {} — применю при следующей синхронизации",
+                            human_count(n),
+                            alert.peer
+                        ));
+                        // Applied by a session, so one is asked for the way
+                        // the button asks — which is what makes it happen on a
+                        // daemon that only listens. Should the dial fail, the
+                        // approval waits for the next session the peer opens.
+                        st.pending = true;
+                        st.verifying = true;
+                        sync_scope = String::new();
+                        verify_after = Some(String::new());
+                        owed.insert(id);
+                        requested.insert(id);
+                    }
+                    // The hub has moved on to a newer batch than the one on
+                    // the screen; the banner is replaced with it on this same
+                    // tick, and the person looks again.
+                    None => st.event(
+                        "разрешение не применено: список удалений изменился — посмотри его ещё раз",
+                    ),
+                }
             }
             // A check, not a sync: one summary each way, nothing moved. Dialled
             // straight rather than through `owed`, because the dialer election
@@ -1059,8 +1140,16 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         if verify_after.is_some() && requested.is_empty() && hub.idle() && !verify_running {
             let scope = verify_after.take().expect("just checked");
             let mut fired = false;
+            let mut unanswered = Vec::new();
             for id in paired.iter().filter(|p| addresses.contains_key(p)) {
                 if hub.is_active(id) {
+                    continue;
+                }
+                // A session that stalled deaf also leaves the hub idle, so
+                // "finished" alone would read as "synced". Nothing moved, and
+                // there is nobody to check it with.
+                if gone_quiet.get(id) == Some(&hub.peer_totals(id).frames_in) {
+                    unanswered.push(*id);
                     continue;
                 }
                 match hub.audit_with_in(&node, *id, &scope) {
@@ -1072,6 +1161,15 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 }
             }
             let mut st = status.lock().unwrap();
+            for id in unanswered {
+                let text = format!(
+                    "{} не отвечает по адресу {} — синхронизация не прошла",
+                    peer_label(&names, &id),
+                    addresses[&id]
+                );
+                st.event(text.clone());
+                st.sync_failed = Some((crate::panel::now_unix(), text));
+            }
             if fired {
                 st.event("синхронизация прошла — сверяю итог".to_string());
                 verify_running = true;
@@ -1093,32 +1191,129 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             }
         }
         for batch in hub.drain_held() {
-            println!();
-            println!(
-                "  HELD          {} asked for deletions that look like an accident:",
-                batch.peer.short()
-            );
-            println!("                {}", batch.reason);
-            println!("                Nothing was deleted. If this is intended, approve it on the");
-            println!("                panel — the button under the red banner — or re-run the");
-            println!("                daemon with --force-deletions; otherwise check that peer's");
-            println!("                folder.");
-            println!();
-            let mut st = status.lock().unwrap();
-            let alert = crate::panel::HeldAlert {
-                peer: peer_label(&names, &batch.peer),
-                peer_id: batch.peer.to_hex(),
-                reason: batch.reason,
-                deletions: batch.deletions,
-                at: crate::panel::now_unix(),
-            };
-            // One banner per peer. Every retry session re-detects the same
-            // hold, and one whose count has grown is the same situation with a
-            // newer number — not a second thing to approve.
-            match st.held.iter_mut().find(|h| h.peer_id == alert.peer_id) {
-                Some(existing) => *existing = alert,
-                None => st.held.push(alert),
+            let peer_hex = batch.peer.to_hex();
+            let label = peer_label(&names, &batch.peer);
+            {
+                let mut st = status.lock().unwrap();
+                // A retry session re-detecting the batch already on the
+                // screen: the same files, so the same banner, report and time.
+                if st
+                    .held
+                    .iter()
+                    .any(|h| h.peer_id == peer_hex && h.id == batch.id)
+                {
+                    continue;
+                }
+                println!();
+                println!(
+                    "  HELD          {} asked for deletions that look like an accident:",
+                    batch.peer.short()
+                );
+                println!("                {}", batch.reason);
+                println!(
+                    "                Nothing was deleted. If this is intended, approve it on the"
+                );
+                println!("                panel — the button under the red banner — or re-run the");
+                println!(
+                    "                daemon with --force-deletions; otherwise check that peer's"
+                );
+                println!("                folder. Working out which files these are…");
+                println!();
+                let alert = crate::panel::HeldAlert {
+                    peer: label.clone(),
+                    peer_id: peer_hex,
+                    reason: batch.reason.clone(),
+                    deletions: batch.deletions,
+                    at: crate::panel::now_unix(),
+                    id: batch.id,
+                    report: crate::panel::Report::Building,
+                };
+                // One banner per peer. A batch that has changed since — a
+                // retry session found more files, or different ones — is the
+                // same situation with a newer list, not a second thing to
+                // approve.
+                match st.held.iter_mut().find(|h| h.peer_id == alert.peer_id) {
+                    Some(existing) => *existing = alert,
+                    None => st.held.push(alert),
+                }
             }
+            crate::held::spawn(
+                crate::held::Job {
+                    index: Arc::clone(&index),
+                    folder,
+                    peer: batch.peer,
+                    peer_label: label,
+                    side: Side::Holding,
+                    id: batch.id,
+                    reason: batch.reason,
+                    deletions: batch.deletions,
+                    paths: batch.paths,
+                    list_path: fstate.join(format!("held-from-{}.txt", batch.peer.short())),
+                },
+                report_tx.clone(),
+            );
+        }
+
+        // Reports that have finished, each delivered to the banner or card it
+        // was built for — if that batch is still the one on show.
+        while let Ok(done) = report_rx.try_recv() {
+            let state = match done.report {
+                Ok(r) => {
+                    crate::held::console(&done.peer, done.side, &r, done.list.as_deref());
+                    crate::panel::Report::Ready {
+                        report: Arc::new(r),
+                        list: done.list,
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "  held          report on {} failed: {e}",
+                        done.peer.short()
+                    );
+                    crate::panel::Report::Failed(e)
+                }
+            };
+            match done.side {
+                Side::Holding => {
+                    let mut st = status.lock().unwrap();
+                    let peer_hex = done.peer.to_hex();
+                    if let Some(alert) = st
+                        .held
+                        .iter_mut()
+                        .find(|h| h.peer_id == peer_hex && h.id == done.id)
+                    {
+                        alert.report = state;
+                    }
+                }
+                Side::Deleting => {
+                    if let Some((id, slot)) = peer_reports.get_mut(&done.peer)
+                        && *id == done.id
+                    {
+                        *slot = state;
+                    }
+                }
+            }
+        }
+
+        // Deletions a session applied change the folder without the watcher
+        // noticing anything — each file was tombstoned in the index before it
+        // left the disk — so the counts on the panel kept the old figure until
+        // something else moved. Seen on a test pair as "файлов 70" over a check
+        // that had just counted 35. Counted once the sessions are done, and
+        // outside the panel's lock: on a large folder a count is seconds.
+        let applied: u64 = paired
+            .iter()
+            .map(|p| hub.peer_totals(p).deletions_applied)
+            .sum();
+        if applied != deletions_seen && hub.idle() {
+            deletions_seen = applied;
+            let files = index.count(folder).unwrap_or(0);
+            let bytes = index.total_bytes(folder).unwrap_or(0);
+            let tombstones = index.count_tombstones(folder).unwrap_or(0);
+            let mut st = status.lock().unwrap();
+            st.files = files;
+            st.bytes = bytes;
+            st.tombstones = tombstones;
         }
 
         // 5. Refresh what the panel shows.
@@ -1147,16 +1342,73 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 {
                     located_at.insert(*id, crate::panel::now_unix());
                 }
-                let held = totals.peer_held.map(|h| h.deletions);
-                if told_held.insert(*id, held) != Some(held)
-                    && let Some(n) = held
+                // The same two versions in conflict two syncs running is never
+                // a person: a warning, with the paths, rather than a counter
+                // that quietly grows every fifteen minutes. See
+                // `syncapp_core::hub::repeated_conflicts`.
+                if !totals.repeated_conflicts.is_empty() {
+                    let shown: Vec<&str> = totals
+                        .repeated_conflicts
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect();
+                    let more = totals.repeated_conflicts.len().saturating_sub(shown.len());
+                    let w = format!(
+                        "один и тот же конфликт повторяется при каждой синхронизации — это ошибка \
+                         syncapp (или файл, который не дают заменить), а не чья-то правка: {}{}",
+                        shown.join(", "),
+                        if more > 0 {
+                            format!(" и ещё {more}")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    if !st.warnings.contains(&w) {
+                        println!("  conflict      repeats every sync: {}", shown.join(", "));
+                        st.warnings.push(w);
+                    }
+                }
+                // Said once per batch, by its id. Keyed on whether a note was
+                // present, it was said again on every sync: each new session
+                // sends its deletions before the peer's answer comes back, and
+                // for that moment the note is withdrawn — so the same eleven
+                // thousand were announced every fifteen minutes, all day.
+                if let Some(h) = &totals.peer_held
+                    && told_held.insert(*id, h.id) != Some(h.id)
                 {
                     st.event(format!(
                         "{}: придержал {} наших удалений как возможную аварию — \
                          разрешить их можно на его панели",
                         peer_label(&names, id),
-                        human_count(n)
+                        human_count(h.deletions)
                     ));
+                }
+                // Which of our deletions those are, examined against our own
+                // tombstones: moved here, or gone for good. Started once per
+                // batch the peer names, off the loop like the other side's,
+                // and kept while the note blinks out between sessions — the
+                // same batch coming back is not worth examining twice.
+                match &totals.peer_held {
+                    Some(h) if peer_reports.get(id).map(|(b, _)| *b) != Some(h.id) => {
+                        peer_reports.insert(*id, (h.id, crate::panel::Report::Building));
+                        crate::held::spawn(
+                            crate::held::Job {
+                                index: Arc::clone(&index),
+                                folder,
+                                peer: *id,
+                                peer_label: peer_label(&names, id),
+                                side: Side::Deleting,
+                                id: h.id,
+                                reason: h.reason.clone(),
+                                deletions: h.deletions,
+                                paths: h.paths.as_ref().clone(),
+                                list_path: fstate.join(format!("held-by-{}.txt", id.short())),
+                            },
+                            report_tx.clone(),
+                        );
+                    }
+                    _ => {}
                 }
             }
             st.peers = paired
@@ -1172,6 +1424,10 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                         .unwrap_or(0);
                     let activity = if !addresses.contains_key(id) {
                         "не найден в сети".to_string()
+                    } else if !active && gone_quiet.get(id) == Some(&stats.frames_in) {
+                        // Before the audit below: its verdict is about the last
+                        // time they spoke, and this says that was not now.
+                        "не отвечает".to_string()
                     } else if !active {
                         // "Synced" is a claim about two folders, and it was
                         // being made from one daemon's idleness. On a pair where
@@ -1199,6 +1455,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                         match stats.audit.as_ref() {
                             Some(a) if a.agree => "проверено: папки совпадают".to_string(),
                             Some(_) => "проверено: папки различаются".to_string(),
+                            None if stats.frames_in == 0 => "связи ещё не было".to_string(),
                             None if stats.peer_files == 0 => {
                                 "на связи, ещё не сверялись".to_string()
                             }
@@ -1249,11 +1506,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                             scope: l.scope.clone(),
                             at: located_at.get(id).copied().unwrap_or(0),
                             same: l.same,
-                            differing: l
-                                .differing
-                                .iter()
-                                .map(|d| (d.name.clone(), d.ours_files, d.theirs_files))
-                                .collect(),
+                            differing: l.differing.clone(),
                         }),
                         audit: stats.audit.as_ref().map(|a| crate::panel::AuditView {
                             scope: a.scope.clone(),
@@ -1268,6 +1521,12 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                             crate::panel::PeerHoldView {
                                 deletions: h.deletions,
                                 reason: h.reason.clone(),
+                                named: h.paths.len() as u64,
+                                report: peer_reports
+                                    .get(id)
+                                    .filter(|(b, _)| *b == h.id)
+                                    .map(|(_, r)| r.clone())
+                                    .unwrap_or_default(),
                             }
                         }),
                         deletions_allowed: hub.allowed_deletions(id),
@@ -1360,130 +1619,17 @@ fn folder_rules(root: &Path) -> Option<std::sync::Arc<syncapp_core::ignore_rules
     syncapp_core::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new)
 }
 
-/// The incremental path: turn a dirty set into index updates, no walking.
+/// The incremental path: turn a dirty set into index updates, no walking. The
+/// work is the core's ([`syncapp_core::watcher::Changes::apply`]), where it is
+/// tested against real folders.
 fn apply_changes(
     index: &Index,
     folder: FolderId,
     root: &Path,
     device: PeerId,
-    mut changes: syncapp_core::watcher::Changes,
+    changes: syncapp_core::watcher::Changes,
 ) -> Result<u64> {
-    // An edit to the rules file means the set of visible paths changed in a
-    // way no dirty-path diff can express — newly ignored entries must be
-    // forgotten, newly visible trees walked. The full scan does both, so the
-    // edit is routed into the same recovery path a lost journal takes.
-    if changes
-        .paths
-        .iter()
-        .any(|p| p == syncapp_core::ignore_rules::IGNORE_FILE)
-    {
-        changes.needs_rescan = true;
-    }
-
-    let rules = folder_rules(root);
-    if changes.needs_rescan {
-        // The feed lost track; the full pass is the only honest recovery.
-        let st = Scanner::new(index, folder)
-            .device(device)
-            .rules(rules.clone())
-            .scan(walk::walk_with(root, 0, rules), |e| {
-                walk::hash_file(root, e)
-            })
-            .map_err(|e| anyhow::anyhow!("rescanning: {e}"))?;
-        return Ok(st.seen + st.deleted);
-    }
-
     changes
-        .resolve_ids(index, folder)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let mut present: Vec<ScanEntry> = Vec::new();
-    let mut gone: Vec<String> = Vec::new();
-    for p in &changes.paths {
-        match walk::stat_entry(root, p) {
-            Some(e) => present.push(e),
-            None => gone.push(p.clone()),
-        }
-    }
-    gone.extend(
-        changes
-            .deletions_in_dirs(index, folder, |d| walk::list_dir(root, d))
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-    );
-
-    // Deleted *directories*. Neither feed spells these out per file — FSEvents
-    // names the directory, and the USN journal cannot resolve a parent that is
-    // itself gone — so a dirty path or dirty dir whose disk entry no longer
-    // exists means everything the index holds under it is gone too. If the
-    // path does not exist, no descendant of it can.
-    let mut roots: Vec<String> = changes.paths.iter().cloned().collect();
-    roots.extend(changes.dirs.iter().cloned());
-    for p in roots {
-        if p.is_empty() || walk::full_path(root, &p).exists() {
-            continue;
-        }
-        for (path, meta) in index
-            .scan_prefix(folder, &format!("{p}/"))
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-        {
-            if !meta.is_deleted() {
-                gone.push(path);
-            }
-        }
-    }
-
-    // The Windows shape of the same event: the journal reports a deletion in
-    // a *parent* that still exists, and the thing deleted was a subdirectory.
-    // The parent's file listing cannot show it — a directory is not an index
-    // entry — so the index's own idea of the parent's subdirectories is
-    // checked against the disk, and a vanished one takes its subtree.
-    for d in &changes.dirs {
-        let prefix = if d.is_empty() {
-            String::new()
-        } else {
-            format!("{d}/")
-        };
-        let mut subdirs: HashSet<String> = HashSet::new();
-        for (path, meta) in index
-            .scan_prefix(folder, &prefix)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-        {
-            if meta.is_deleted() {
-                continue;
-            }
-            if let Some((sub, _)) = path[prefix.len()..].split_once('/') {
-                subdirs.insert(format!("{prefix}{sub}"));
-            }
-        }
-        for sd in subdirs {
-            if walk::full_path(root, &sd).exists() {
-                continue;
-            }
-            for (path, meta) in index
-                .scan_prefix(folder, &format!("{sd}/"))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-            {
-                if !meta.is_deleted() {
-                    gone.push(path);
-                }
-            }
-        }
-    }
-    gone.sort();
-    gone.dedup();
-    // A path the index never held is not a deletion, just noise from the feed.
-    gone.retain(|p| {
-        index
-            .get(folder, p)
-            .ok()
-            .flatten()
-            .is_some_and(|m| !m.is_deleted())
-    });
-
-    let st = Scanner::new(index, folder)
-        .device(device)
-        .rules(rules)
-        .apply_changes(present, &gone, |e| walk::hash_file(root, e))
-        .map_err(|e| anyhow::anyhow!("applying changes: {e}"))?;
-    Ok(st.hashed + st.unchanged + st.deleted)
+        .apply(index, folder, root, device)
+        .map_err(|e| anyhow::anyhow!("applying changes: {e}"))
 }

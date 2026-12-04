@@ -14,7 +14,7 @@ fn main() {
 
     if let Some(prefix) = a.get(2) {
         for (path, meta) in index.scan_prefix(folder, prefix).expect("scan") {
-            let h: String = meta.recon_hash()[..8]
+            let h: String = meta.claim().fingerprint_bytes()[..8]
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
@@ -33,7 +33,7 @@ fn main() {
     for (path, meta) in index.scan_prefix(folder, "").expect("scan") {
         let mut hasher = blake3::Hasher::new();
         hasher.update(path.as_bytes());
-        hasher.update(&meta.recon_hash());
+        hasher.update(&meta.claim().fingerprint_bytes());
         let digest = hasher.finalize();
         let h: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
         // Fold into every ancestor, so a difference can be walked downward.

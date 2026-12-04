@@ -39,5 +39,8 @@ daemon-*.log
 # описано, из чего такие файлы собираются.
 /autostart.cmd
 /sync-once.cmd
+# The other half of sync-once: it names this machine's folder and panel, and it
+# is only meaningful beside the .cmd that calls it.
+/sync-once.ps1
 /find-mac.sh
 /mac-addrs.txt

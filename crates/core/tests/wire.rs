@@ -4,15 +4,23 @@
 //! where both ends are the same program — and a trap if a mismatch is ever
 //! decoded rather than refused. Most of what follows is about that trap.
 
-use syncapp_core::index::Hash;
+use syncapp_core::index::{Claim, ContentHash};
 use syncapp_core::net::{Message, PeerId};
 use syncapp_core::recon::{Batch, Fingerprint, ItemRef, Listing, Msg, Range, RangeClaim};
 use syncapp_core::transfer::{Bundle, BundledFile};
 use syncapp_core::versions::VersionVector;
 use syncapp_core::wire::{Error, Frame, VERSION, decode, encode};
 
-fn hash(n: u8) -> Hash {
-    [n; 32]
+fn hash(n: u8) -> ContentHash {
+    ContentHash::from_stored([n; 32])
+}
+
+fn claim(n: u8) -> Claim {
+    Claim::Live(hash(n))
+}
+
+fn block(n: u8) -> syncapp_core::transfer::BlockHash {
+    syncapp_core::transfer::BlockHash::from_stored([n; 32])
 }
 
 fn vv(entries: &[(u8, u64)]) -> VersionVector {
@@ -42,14 +50,18 @@ fn every_frame_survives_a_round_trip() {
         prefix: "egor".into(),
         children: vec![
             syncapp_core::recon::ChildClaim {
-                name: String::new(),
-                files: 3,
-                fingerprint: Fingerprint::of("egor/readme.md", &hash(4)),
+                name: "readme.md".into(),
+                file: true,
+                files: 1,
+                bytes: 2_048,
+                fingerprint: Fingerprint::of("egor/readme.md", &claim(4)),
             },
             syncapp_core::recon::ChildClaim {
                 name: "source".into(),
+                file: false,
                 files: 1_240,
-                fingerprint: Fingerprint::of("egor/source/main.py", &hash(5)),
+                bytes: 98_304_000,
+                fingerprint: Fingerprint::of("egor/source/main.py", &claim(5)),
             },
         ],
         answer: true,
@@ -57,6 +69,10 @@ fn every_frame_survives_a_round_trip() {
     roundtrip(Frame::Held {
         deletions: 10_080,
         reason: "10080 deletions in one batch, at or above the limit of 10000".into(),
+        paths: vec![
+            "export-tg/exports/чат/photo_1.jpg".into(),
+            "notes.txt".into(),
+        ],
     });
     roundtrip(Frame::Error("something went wrong".into()));
     roundtrip(Frame::Want {
@@ -87,7 +103,8 @@ fn every_frame_survives_a_round_trip() {
     }));
     roundtrip(Frame::BlockMap {
         path: "big.bin".into(),
-        blocks: vec![hash(1), hash(2), hash(3)],
+        blocks: vec![block(1), block(2), block(3)],
+        hash: hash(4),
         version: vv(&[(7, 42)]),
     });
     roundtrip(Frame::WantBlocks {
@@ -105,7 +122,7 @@ fn every_frame_survives_a_round_trip() {
 #[test]
 fn a_reconciliation_exchange_survives() {
     let mut fp = Fingerprint::ZERO;
-    fp.add(Fingerprint::of("some/path", &hash(4)));
+    fp.add(Fingerprint::of("some/path", &claim(4)));
 
     let frame = Frame::Recon(Msg::Exchange(Batch {
         claims: vec![RangeClaim {
@@ -120,7 +137,7 @@ fn a_reconciliation_exchange_survives() {
             range: Range::all(),
             items: vec![ItemRef {
                 path: "x/y.txt".into(),
-                hash: hash(5),
+                hash: claim(5),
             }],
         }],
         wants: vec![Range {

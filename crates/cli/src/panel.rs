@@ -1,10 +1,11 @@
 //! The local web panel: what the daemon knows, visible without a console.
 //!
 //! The daemon owns a [`Status`] snapshot behind a mutex; a plain `TcpListener`
-//! on its own thread serves it. Three open GETs — `/` (one embedded HTML
-//! page), `/status.json` (what the page polls) and `/dirs` (the folder
-//! picker) — and a few token-guarded POSTs that leave a note for the daemon
-//! loop: a sync, a check, a peer's address, and approval of a held deletion.
+//! on its own thread serves it. A few open GETs — `/` (one embedded HTML
+//! page), `/status.json` (what the page polls), `/dirs` (the folder picker),
+//! and `/held` and `/held.txt` (a held batch in full) — and a few
+//! token-guarded POSTs that leave a note for the daemon loop: a sync, a check,
+//! a peer's address, and approval of a held deletion.
 //!
 //! # Why this is not a web framework
 //!
@@ -23,10 +24,12 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use syncapp_core::held::{HeldReport, Side, Standing};
 
 /// One peer, as the panel sees it.
 #[derive(Debug, Clone, Default)]
@@ -118,6 +121,34 @@ pub struct ConflictView {
 pub struct PeerHoldView {
     pub deletions: u64,
     pub reason: String,
+    /// How many of the held paths the peer named — all of them, or a sample
+    /// of a batch too large to send whole.
+    pub named: u64,
+    /// What those paths were here: moved, or deleted for good.
+    pub report: Report,
+}
+
+/// Where a held batch's report stands. It is built off the daemon's loop, so
+/// the batch reaches the page before its report does.
+#[derive(Debug, Clone, Default)]
+pub enum Report {
+    #[default]
+    Building,
+    Ready {
+        report: Arc<HeldReport>,
+        /// The full list, as a text file beside the index.
+        list: Option<PathBuf>,
+    },
+    Failed(String),
+}
+
+impl Report {
+    fn list(&self) -> Option<&PathBuf> {
+        match self {
+            Report::Ready { list, .. } => list.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// A deletion batch the guard refused. Stays on the panel until approved or
@@ -128,9 +159,15 @@ pub struct HeldAlert {
     /// The peer's id, which an approval has to name.
     pub peer_id: String,
     pub reason: String,
-    /// How many were refused — what an approval is of.
+    /// How many were refused.
     pub deletions: u64,
     pub at: u64,
+    /// Names exactly the files in the batch. The page quotes it back with an
+    /// approval, so a batch that changed while it was on the screen is not
+    /// approved on the strength of the old list.
+    pub id: u64,
+    /// Where the files are and whether any of them exists nowhere else.
+    pub report: Report,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +224,10 @@ pub struct Status {
     /// Set by the page's "find where" search: one level of the tree, under
     /// `requested_scope`. Same shape as the check, one exchange, nothing moved.
     pub locate_requested: bool,
+    /// When and why the last button sync reached nobody, for the page to say so
+    /// instead of "завершена". Compared by time, like an audit, so it needs no
+    /// clearing.
+    pub sync_failed: Option<(u64, String)>,
     /// Which subtree the pending request is about; empty is the whole folder.
     ///
     /// Shared by both buttons because only one request is ever outstanding: the
@@ -215,10 +256,11 @@ pub struct Status {
     /// Cleared by the loop once applied, like `sync_requested`.
     pub set_addr: Option<(String, String)>,
     /// A held batch a human approved from the page: the id of the peer whose
-    /// deletions they are. The loop looks the batch up in `held`, lifts the
-    /// guard by that many for that peer, clears the banner and asks for the
-    /// session that will apply it.
-    pub approve_deletions: Option<String>,
+    /// deletions they are, and the id of the batch they were shown. The loop
+    /// looks the batch up in `held`, lets exactly those paths through for
+    /// that peer, clears the banner and asks for the session that will apply
+    /// it.
+    pub approve_deletions: Option<(String, u64)>,
 }
 
 /// Built outside the peer map: nesting it inline pushed `json!` past its
@@ -229,9 +271,8 @@ pub struct LocateView {
     pub scope: String,
     pub at: u64,
     pub same: u64,
-    /// `(name, files here, files there)`; `None` is "no entry at all on that
-    /// side". An empty name is the files lying directly in the scope.
-    pub differing: Vec<(String, Option<u64>, Option<u64>)>,
+    /// The children that differ. See [`syncapp_core::session::LocateEntry`].
+    pub differing: Vec<syncapp_core::session::LocateEntry>,
 }
 
 fn locate_json(l: &LocateView) -> Value {
@@ -239,9 +280,108 @@ fn locate_json(l: &LocateView) -> Value {
         "scope": l.scope,
         "at": l.at,
         "same": l.same,
-        "differing": l.differing.iter().map(|(name, ours, theirs)| json!({
-            "name": name, "ours": ours, "theirs": theirs,
+        "differing": l.differing.iter().map(|d| json!({
+            "name": d.name,
+            "file": d.file,
+            "ours": d.ours_files,
+            "theirs": d.theirs_files,
+            "ours_bytes": d.ours_bytes,
+            "theirs_bytes": d.theirs_bytes,
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// Directories a banner names; the window lists all the report has.
+const GROUPS_IN_BANNER: usize = 6;
+
+/// A batch id as the page carries it. Sixteen hex digits, because a page's
+/// numbers are doubles and lose a u64's low bits past 2^53 — the id would come
+/// back as a different batch.
+fn id_hex(id: u64) -> String {
+    format!("{id:016x}")
+}
+
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Holding => "here",
+        Side::Deleting => "there",
+    }
+}
+
+/// A held batch's report for the page: the counts and the first `groups`
+/// directories always, and the per-file list only when `files` — the banner
+/// is serialised every second and the list can be five hundred paths.
+fn report_json(state: &Report, groups: usize, files: bool) -> Value {
+    let (r, list) = match state {
+        Report::Building => return json!({ "state": "building" }),
+        Report::Failed(e) => return json!({ "state": "failed", "error": e }),
+        Report::Ready { report, list } => (report, list),
+    };
+    let shown: Vec<Value> = r
+        .groups
+        .iter()
+        .take(groups)
+        .map(|g| {
+            json!({
+                "dir": g.dir, "direct": g.direct, "files": g.files, "safe": g.safe,
+                "only": g.only, "live": g.live, "moved_to": g.moved_to,
+            })
+        })
+        .collect();
+    let hidden = r.groups.iter().skip(groups);
+    let more_groups = r.more_groups + hidden.clone().count() as u64;
+    let more_files = r.more_files + hidden.map(|g| g.files).sum::<u64>();
+    let listed: Vec<Value> = if files {
+        r.files
+            .iter()
+            .map(|f| {
+                let (standing, copy) = match &f.standing {
+                    Standing::CopyAt(q) => ("copy", Some(q.as_str())),
+                    Standing::Empty => ("empty", None),
+                    Standing::Only => ("only", None),
+                    Standing::Unknown => ("unknown", None),
+                };
+                json!({ "path": f.path, "size": f.size, "standing": standing, "copy": copy })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut out = json!({
+        "state": "ready",
+        "side": side_name(r.side),
+        "total": r.total,
+        "examined": r.examined,
+        "copied": r.copied,
+        "empty": r.empty,
+        "only": r.only,
+        "unknown": r.unknown,
+        "only_bytes": r.only_bytes,
+        "nothing_lost": r.nothing_lost(),
+        "common": r.common,
+        "common_live": r.common_live,
+        "common_moved_to": r.common_moved_to,
+        "more_groups": more_groups,
+        "more_files": more_files,
+        "has_list": list.is_some(),
+    });
+    out["groups"] = Value::Array(shown);
+    out["files"] = Value::Array(listed);
+    out
+}
+
+fn held_json(h: &HeldAlert, groups: usize, files: bool) -> Value {
+    json!({
+        "peer": h.peer, "peer_id": h.peer_id, "reason": h.reason,
+        "deletions": h.deletions, "at": h.at, "id": id_hex(h.id),
+        "report": report_json(&h.report, groups, files),
+    })
+}
+
+fn peer_hold_json(h: &PeerHoldView, groups: usize, files: bool) -> Value {
+    json!({
+        "deletions": h.deletions, "reason": h.reason, "named": h.named,
+        "report": report_json(&h.report, groups, files),
     })
 }
 
@@ -290,6 +430,7 @@ impl Status {
             "tombstones": self.tombstones,
             "started": self.started,
             "sync_requested": self.sync_requested,
+            "sync_failed": self.sync_failed.as_ref().map(|(at, text)| json!({ "at": at, "text": text })),
             "pending": self.pending,
             "verifying": self.verifying,
             "now": now_unix(),
@@ -317,18 +458,16 @@ impl Status {
                 "rate": p.rate,
                 "audit": p.audit.as_ref().map(audit_json),
                 "locate": p.locate.as_ref().map(locate_json),
-                "held_by_peer": p.held_by_peer.as_ref().map(|h| json!({
-                    "deletions": h.deletions, "reason": h.reason,
-                })),
+                "held_by_peer": p.held_by_peer.as_ref()
+                    .map(|h| peer_hold_json(h, GROUPS_IN_BANNER, false)),
                 "deletions_allowed": p.deletions_allowed,
             })).collect::<Vec<_>>(),
             "warnings": self.warnings,
             "watch_ms": self.watch_ms,
             "net_ms": self.net_ms,
-            "held": self.held.iter().map(|h| json!({
-                "peer": h.peer, "peer_id": h.peer_id, "reason": h.reason,
-                "deletions": h.deletions, "at": h.at,
-            })).collect::<Vec<_>>(),
+            "held": self.held.iter()
+                .map(|h| held_json(h, GROUPS_IN_BANNER, false))
+                .collect::<Vec<_>>(),
             // Newest first: the page shows a tail, not a log file.
             "events": self.events.iter().rev().map(|e| json!({
                 "at": e.at, "text": e.text,
@@ -402,6 +541,19 @@ fn handle(
     let request = String::from_utf8_lossy(&buf[..used]);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+
+    // DNS rebinding. A page on some other site can point its own hostname at
+    // 127.0.0.1 and then read this panel as if it were its own origin — the
+    // token in the page included, and with it every button, the one that lets
+    // a held deletion through among them. Binding to loopback does not stop
+    // that; the Host header does, because the browser fills it with the name
+    // it believes it is talking to, and for this panel that is only ever a
+    // loopback name. A request without one is not from a browser.
+    if let Some(host) = header(&request, "host")
+        && !is_loopback_host(host)
+    {
+        return respond(stream, 403, "text/plain", b"not a local address");
+    }
 
     // The one route that is not read-only, and the only one that needs the
     // token (GUI-PLAN §4). It cannot delete, approve or reconfigure anything —
@@ -539,11 +691,16 @@ fn handle(
     // the loop lifts the guard by that many, for that peer, for one session —
     // and the batch is looked up here rather than taken from the request, so
     // the page can only approve what the daemon itself reported.
+    //
+    // The page also names the batch it showed, and a batch that has changed
+    // since — a retry session found different files — is refused rather than
+    // approved on the strength of the old list.
     if method == "POST" && path.starts_with("/approve-deletions") {
         if field(path, "token") != token {
             return respond(stream, 403, "text/plain", b"bad token");
         }
         let peer = field(path, "peer");
+        let id = u64::from_str_radix(&field(path, "id"), 16).ok();
         let mut st = status.lock().unwrap();
         let Some(batch) = st.held.iter().find(|h| h.peer_id == peer) else {
             let body = json!({
@@ -553,10 +710,70 @@ fn handle(
             .to_string();
             return respond(stream, 200, "application/json", body.as_bytes());
         };
-        let deletions = batch.deletions;
-        st.approve_deletions = Some(peer);
+        if id != Some(batch.id) {
+            let body = json!({
+                "ok": false,
+                "reason": "список изменился, пока был на экране — посмотри его ещё раз",
+            })
+            .to_string();
+            return respond(stream, 200, "application/json", body.as_bytes());
+        }
+        let (deletions, id) = (batch.deletions, batch.id);
+        st.approve_deletions = Some((peer, id));
         let body = json!({ "ok": true, "deletions": deletions }).to_string();
         return respond(stream, 200, "application/json", body.as_bytes());
+    }
+
+    // A held batch in full: every directory the report found, and the files
+    // worth looking at first. Read-only and open, like `/status.json` — the
+    // same paths, in more detail, to a page bound to 127.0.0.1. `side=here`
+    // is a batch this machine is holding; `side=there` is ours, held by the
+    // peer.
+    let route = path.split('?').next().unwrap_or("");
+    if method == "GET" && (route == "/held" || route == "/held.txt") {
+        let peer = field(path, "peer");
+        let there = field(path, "side") == "there";
+        let st = status.lock().unwrap();
+        let found = if there {
+            st.peers
+                .iter()
+                .find(|p| p.id == peer)
+                .and_then(|p| p.held_by_peer.as_ref())
+                .map(|h| {
+                    (
+                        peer_hold_json(h, usize::MAX, true),
+                        h.report.list().cloned(),
+                    )
+                })
+        } else {
+            st.held
+                .iter()
+                .find(|h| h.peer_id == peer)
+                .map(|h| (held_json(h, usize::MAX, true), h.report.list().cloned()))
+        };
+        drop(st);
+        let Some((body, list)) = found else {
+            return respond(
+                stream,
+                404,
+                "text/plain; charset=utf-8",
+                "такой пачки нет".as_bytes(),
+            );
+        };
+        if route == "/held" {
+            return respond(stream, 200, "application/json", body.to_string().as_bytes());
+        }
+        // The list file the daemon wrote. Its path came from the daemon,
+        // never from the request.
+        return match list.map(std::fs::read) {
+            Some(Ok(text)) => respond(stream, 200, "text/plain; charset=utf-8", &text),
+            _ => respond(
+                stream,
+                404,
+                "text/plain; charset=utf-8",
+                "списка нет — он ещё составляется или не записался".as_bytes(),
+            ),
+        };
     }
 
     // The subfolders directly under one path, so the panel can offer a list to
@@ -654,6 +871,34 @@ fn complete_addr(text: &str, default_port: u16) -> Option<String> {
     Some(std::net::SocketAddr::new(ip, default_port).to_string())
 }
 
+/// One request header's value, by case-insensitive name.
+fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+/// Whether a Host header names this machine's loopback, port or no port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        // `[::1]` or `[::1]:8385`
+        match rest.split_once(']') {
+            Some((inner, _)) => inner,
+            None => return false,
+        }
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
 /// One query field, percent-decoded enough for what the page sends.
 fn field(path: &str, name: &str) -> String {
     let q = path.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -745,7 +990,39 @@ fn respond(
 
 #[cfg(test)]
 mod tests {
-    use super::complete_addr;
+    use super::{complete_addr, header, is_loopback_host};
+
+    #[test]
+    fn only_loopback_names_may_reach_the_panel() {
+        for ok in [
+            "127.0.0.1:8385",
+            "127.0.0.1",
+            "localhost:8384",
+            "LOCALHOST",
+            "[::1]:8385",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(ok), "{ok} was refused");
+        }
+        // What a rebinding page sends: its own name, resolved to 127.0.0.1.
+        for bad in [
+            "evil.example:8385",
+            "127.0.0.1.evil.example",
+            "localhost.evil",
+            "[::2]:8385",
+            "",
+            "[::1",
+        ] {
+            assert!(!is_loopback_host(bad), "{bad} was let through");
+        }
+    }
+
+    #[test]
+    fn headers_are_found_by_name_whatever_the_case() {
+        let req = "GET / HTTP/1.1\r\nhOsT: 127.0.0.1:8385\r\nAccept: */*\r\n\r\n";
+        assert_eq!(header(req, "host"), Some("127.0.0.1:8385"));
+        assert_eq!(header(req, "cookie"), None);
+    }
 
     #[test]
     fn a_bare_ip_borrows_the_daemons_own_port() {

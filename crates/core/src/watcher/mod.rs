@@ -70,6 +70,20 @@ pub struct Changes {
     ///
     /// Only direct children matter; a nested directory produces its own records.
     pub dirs: BTreeSet<String>,
+    /// Directories whose whole subtree changed without a record for anything
+    /// inside it: ones that were renamed or moved.
+    ///
+    /// Neither feed reports the files inside a directory that moves. Their own
+    /// entries are not touched — only the directory's is — so the journal has
+    /// one record for the directory and none for its ten thousand files, and
+    /// FSEvents one event for each of its two names. Both watchers used to
+    /// skip directory events as "reported alongside their contents", which is
+    /// true of a creation and false of a move: the moved files never reached
+    /// the index under their new paths, the old ones stayed in it as live
+    /// rows, and the folder check compared two equally stale indexes and
+    /// called them agreed. The consumer walks a tree that exists, and takes
+    /// everything the index holds under one that does not.
+    pub trees: BTreeSet<String>,
     /// The feed lost track and the whole watched root has to be rescanned.
     ///
     /// On Windows this means the journal wrapped or was recreated. On macOS it
@@ -84,12 +98,16 @@ pub struct Changes {
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
-        !self.needs_rescan && self.paths.is_empty() && self.ids.is_empty() && self.dirs.is_empty()
+        !self.needs_rescan
+            && self.paths.is_empty()
+            && self.ids.is_empty()
+            && self.dirs.is_empty()
+            && self.trees.is_empty()
     }
 
     /// Distinct things to look at.
     pub fn len(&self) -> usize {
-        self.paths.len() + self.ids.len() + self.dirs.len()
+        self.paths.len() + self.ids.len() + self.dirs.len() + self.trees.len()
     }
 
     /// Marks the whole root dirty and drops the detail, which is now noise.
@@ -98,6 +116,7 @@ impl Changes {
         self.paths.clear();
         self.ids.clear();
         self.dirs.clear();
+        self.trees.clear();
     }
 
     pub fn merge(&mut self, other: Changes) {
@@ -112,6 +131,7 @@ impl Changes {
         self.paths.extend(other.paths);
         self.ids.extend(other.ids);
         self.dirs.extend(other.dirs);
+        self.trees.extend(other.trees);
     }
 
     /// Works out what the dirty directories lost.
@@ -134,23 +154,143 @@ impl Changes {
             // A directory that no longer exists takes everything under it, and
             // the prefix scan below already covers that case.
             let present: HashSet<String> = list(dir).unwrap_or_default().into_iter().collect();
-            let prefix = if dir.is_empty() {
-                String::new()
-            } else {
-                format!("{dir}/")
-            };
-            for (path, _) in index.scan_prefix(folder, &prefix)? {
-                // Only direct children: a nested directory reports its own.
-                let rest = &path[prefix.len()..];
-                if rest.contains('/') {
-                    continue;
-                }
-                if !present.contains(&path) {
+            // Only direct children: a nested directory reports its own. Read
+            // as children rather than as the whole subtree filtered down — a
+            // deletion at the root of a two-million-file folder used to load
+            // every row in it to look at the few dozen lying directly there.
+            let (files, _) = index.children(folder, dir)?;
+            for (path, meta) in files {
+                if !meta.is_deleted() && !present.contains(&path) {
                     gone.push(path);
                 }
             }
         }
         Ok(gone)
+    }
+
+    /// The incremental path: turns a dirty set into index updates without
+    /// walking the folder, and returns how many entries it touched.
+    ///
+    /// What each kind of candidate means: a path that exists is stat-ed and
+    /// handed to the scanner, a path that does not is a deletion; a dirty
+    /// directory is re-listed against the index, both for files and for whole
+    /// subdirectories that vanished; a tree that exists is walked, and one
+    /// that does not takes its subtree with it. Anything less than a rescan
+    /// can do no better, and a rescan is what a lost feed gets.
+    pub fn apply(
+        mut self,
+        index: &crate::index::Index,
+        folder: crate::index::FolderId,
+        root: &std::path::Path,
+        device: crate::net::PeerId,
+    ) -> crate::index::Result<u64> {
+        use crate::scanner::Scanner;
+        use crate::walk;
+
+        // An edit to the rules file means the set of visible paths changed in
+        // a way no dirty-path diff can express — newly ignored entries must be
+        // forgotten, newly visible trees walked. The full scan does both, so
+        // the edit is routed into the same recovery path a lost journal takes.
+        if self
+            .paths
+            .iter()
+            .any(|p| p == crate::ignore_rules::IGNORE_FILE)
+        {
+            self.needs_rescan = true;
+        }
+
+        // Reloaded each time: the file is human-sized, and a fresh read costs
+        // less than any staleness bug.
+        let rules = crate::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new);
+        if self.needs_rescan {
+            // The feed lost track; the full pass is the only honest recovery.
+            let st = Scanner::new(index, folder)
+                .device(device)
+                .rules(rules.clone())
+                .scan(walk::walk_with(root, 0, rules), |e| {
+                    walk::hash_file(root, e)
+                })?;
+            return Ok(st.seen + st.deleted);
+        }
+
+        self.resolve_ids(index, folder)?;
+
+        let mut present = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        for p in &self.paths {
+            match walk::stat_entry(root, p) {
+                Some(e) => present.push(e),
+                None => gone.push(p.clone()),
+            }
+        }
+        gone.extend(self.deletions_in_dirs(index, folder, |d| walk::list_dir(root, d))?);
+
+        // Deleted *directories*. Neither feed spells these out per file —
+        // FSEvents names the directory, and the USN journal cannot resolve a
+        // parent that is itself gone — so a dirty path, dirty dir or tree
+        // whose disk entry no longer exists means everything the index holds
+        // under it is gone too. A moved directory's old name arrives this way
+        // from FSEvents: as a tree that is not there.
+        for p in self.paths.iter().chain(&self.dirs).chain(&self.trees) {
+            if p.is_empty() || walk::full_path(root, p).exists() {
+                continue;
+            }
+            gone.extend(live_under(index, folder, p)?);
+        }
+
+        // The Windows shape of the same event: the journal reports a deletion
+        // in a *parent* that still exists, and the thing deleted was a
+        // subdirectory. The parent's file listing cannot show it — a directory
+        // is not an index entry — so the index's own idea of the parent's
+        // subdirectories is checked against the disk, and a vanished one takes
+        // its subtree. A moved directory's old name arrives this way from the
+        // journal: the directory it left is marked dirty.
+        for d in &self.dirs {
+            let (_, subdirs) = index.children(folder, d)?;
+            for sub in subdirs {
+                let sd = if d.is_empty() {
+                    sub
+                } else {
+                    format!("{d}/{sub}")
+                };
+                if walk::full_path(root, &sd).exists() {
+                    continue;
+                }
+                gone.extend(live_under(index, folder, &sd)?);
+            }
+        }
+
+        // Directories renamed or moved into place: walked whole, because
+        // nothing inside them produced a record of its own. Streamed into the
+        // scanner rather than collected — a moved tree can be most of the
+        // folder.
+        let moved: Vec<walk::Walk> = self
+            .trees
+            .iter()
+            .map(|t| walk::walk_under(root, t, 0, rules.clone()))
+            .collect();
+
+        gone.sort();
+        gone.dedup();
+        // A path the index never held is not a deletion, just noise from the
+        // feed.
+        gone.retain(|p| {
+            index
+                .get(folder, p)
+                .ok()
+                .flatten()
+                .is_some_and(|m| !m.is_deleted())
+        });
+
+        let st = Scanner::new(index, folder)
+            .device(device)
+            .rules(rules)
+            .apply_changes(
+                present.into_iter().chain(moved.into_iter().flatten()),
+                &gone,
+                |e| walk::hash_file(root, e),
+            )?;
+        Ok(st.hashed + st.unchanged + st.deleted)
     }
 
     /// Turns ids into paths using the index, leaving unresolvable ones behind.
@@ -177,6 +317,20 @@ impl Changes {
         }
         Ok(unresolved)
     }
+}
+
+/// Every live path the index holds under directory `dir`.
+fn live_under(
+    index: &crate::index::Index,
+    folder: crate::index::FolderId,
+    dir: &str,
+) -> crate::index::Result<Vec<String>> {
+    Ok(index
+        .scan_prefix(folder, &format!("{dir}/"))?
+        .into_iter()
+        .filter(|(_, meta)| !meta.is_deleted())
+        .map(|(path, _)| path)
+        .collect())
 }
 
 /// A saved position in the change feed, persisted alongside the index.
@@ -207,6 +361,7 @@ pub struct Collector {
     paths: BTreeSet<String>,
     ids: HashSet<FileId>,
     dirs: BTreeSet<String>,
+    trees: BTreeSet<String>,
     records: u64,
     rescan: bool,
 }
@@ -244,6 +399,14 @@ impl Collector {
         }
     }
 
+    /// Marks a directory whose whole subtree changed at once. See
+    /// [`Changes::trees`].
+    pub fn insert_tree(&mut self, dir: impl Into<String>) {
+        if !self.rescan {
+            self.trees.insert(dir.into());
+        }
+    }
+
     /// Counts a record and inserts its path, for feeds that name every event.
     pub fn record_path(&mut self, path: impl Into<String>) {
         self.bump_records();
@@ -255,6 +418,7 @@ impl Collector {
         self.paths.clear();
         self.ids.clear();
         self.dirs.clear();
+        self.trees.clear();
     }
 
     pub fn finish(self) -> Changes {
@@ -262,6 +426,7 @@ impl Collector {
             paths: self.paths,
             ids: self.ids.into_iter().collect(),
             dirs: self.dirs,
+            trees: self.trees,
             needs_rescan: self.rescan,
             records: self.records,
         }

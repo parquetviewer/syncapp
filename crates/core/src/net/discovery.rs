@@ -24,7 +24,7 @@
 //! and takes an address directly — manual configuration has to stay possible.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -68,7 +68,7 @@ fn unhex(s: &str) -> Option<PeerId> {
 pub struct Discovery {
     daemon: ServiceDaemon,
     full_name: String,
-    found: Arc<Mutex<HashMap<PeerId, SocketAddr>>>,
+    found: Arc<Mutex<HashMap<PeerId, Vec<SocketAddr>>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -96,7 +96,8 @@ impl Discovery {
         let browse = daemon
             .browse(SERVICE)
             .map_err(|e| Error::Io(e.to_string()))?;
-        let found: Arc<Mutex<HashMap<PeerId, SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+        let found: Arc<Mutex<HashMap<PeerId, Vec<SocketAddr>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let thread_found = Arc::clone(&found);
         // A removal announcement carries only the service name, and the name is
         // a truncated id, so the full one has to be remembered from when the
@@ -120,15 +121,20 @@ impl Discovery {
                         if peer == me {
                             continue;
                         }
-                        if let Some(addr) = info.get_addresses().iter().next() {
+                        // Every address, not the first: a machine on a VPN
+                        // announces the tunnel too, and which one comes first
+                        // is the order of a hash set.
+                        let addrs: Vec<SocketAddr> = info
+                            .get_addresses()
+                            .iter()
+                            .map(|addr| SocketAddr::new(*addr, info.get_port()))
+                            .collect();
+                        if !addrs.is_empty() {
                             thread_by_name
                                 .lock()
                                 .unwrap()
                                 .insert(info.get_fullname().to_string(), peer);
-                            thread_found
-                                .lock()
-                                .unwrap()
-                                .insert(peer, SocketAddr::new(*addr, info.get_port()));
+                            thread_found.lock().unwrap().insert(peer, addrs);
                         }
                     }
                     Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
@@ -158,11 +164,48 @@ impl Discovery {
             .lock()
             .unwrap()
             .iter()
-            .map(|(k, v)| (*k, *v))
+            .filter_map(|(k, v)| v.first().map(|a| (*k, *a)))
             .collect();
         v.sort_by_key(|(id, _)| *id);
         v
     }
+
+    /// Everything a peer is currently announcing.
+    pub fn announced(&self, peer: &PeerId) -> Vec<SocketAddr> {
+        self.found
+            .lock()
+            .unwrap()
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Where a peer with a typed address has gone, judging by its announcement.
+///
+/// A typed address outranks discovery, and for good reasons: the daemon's loop
+/// lists them. But DHCP moves a laptop without asking, and then the typed
+/// address is simply wrong, while the peer is announcing the right one on the
+/// same network. So: the same port, which rules out the other daemon on that
+/// machine and a lingering `syncapp pair`; and the same subnet, which rules out
+/// its VPN tunnel. What is left is the same daemon at a new host number.
+///
+/// Only to be asked once the typed address has stopped answering. Nothing here
+/// has to be trusted, since a dial proves the peer's identity by its certificate
+/// and a wrong answer costs one more silent session.
+pub fn moved_to(typed: SocketAddr, announced: &[SocketAddr]) -> Option<SocketAddr> {
+    let same_subnet = |a: &SocketAddr| match (a.ip(), typed.ip()) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+        _ => false,
+    };
+    let mut fits: Vec<SocketAddr> = announced
+        .iter()
+        .copied()
+        .filter(|a| *a != typed && a.port() == typed.port() && same_subnet(a))
+        .collect();
+    // Announcements arrive in hash order; two runs should agree.
+    fits.sort();
+    fits.first().copied()
 }
 
 impl Drop for Discovery {

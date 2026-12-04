@@ -56,6 +56,9 @@ const FSCTL_READ_UNPRIVILEGED_USN_JOURNAL: u32 = 0x0009_03AB;
 const ERROR_JOURNAL_ENTRY_DELETED: u32 = 1181;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
+const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
+const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct JournalData {
@@ -202,6 +205,7 @@ struct Record {
     frn: u64,
     parent_frn: u64,
     is_dir: bool,
+    reason: u32,
 }
 
 /// Parses one `USN_RECORD_V2` or `V3`, returning it and the record length.
@@ -216,9 +220,9 @@ fn parse(b: &[u8]) -> Option<(Record, usize)> {
     if len < 60 || len > b.len() {
         return None;
     }
-    let (frn, parent_frn, attrs) = match rd_u16(b, 4) {
-        2 => (rd_u64(b, 8), rd_u64(b, 16), rd_u32(b, 52)),
-        3 if len >= 76 => (rd_u64(b, 8), rd_u64(b, 24), rd_u32(b, 68)),
+    let (frn, parent_frn, reason, attrs) = match rd_u16(b, 4) {
+        2 => (rd_u64(b, 8), rd_u64(b, 16), rd_u32(b, 40), rd_u32(b, 52)),
+        3 if len >= 76 => (rd_u64(b, 8), rd_u64(b, 24), rd_u32(b, 56), rd_u32(b, 68)),
         _ => return None,
     };
     Some((
@@ -226,9 +230,38 @@ fn parse(b: &[u8]) -> Option<(Record, usize)> {
             frn,
             parent_frn,
             is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+            reason,
         },
         len,
     ))
+}
+
+/// Everything one poll learned about one file reference number, across all
+/// of its records.
+#[derive(Default)]
+struct Seen {
+    is_dir: bool,
+    /// Every directory the entry was in while these records were written.
+    /// One, usually; two for a move, whose `RENAME_OLD_NAME` record carries
+    /// the directory it left — the only trace of the old name the
+    /// unprivileged journal keeps.
+    parents: Vec<u64>,
+    /// The reasons of all its records, together.
+    reasons: u32,
+}
+
+impl Seen {
+    fn add(&mut self, rec: &Record) {
+        self.is_dir |= rec.is_dir;
+        self.reasons |= rec.reason;
+        if !self.parents.contains(&rec.parent_frn) {
+            self.parents.push(rec.parent_frn);
+        }
+    }
+
+    fn renamed(&self) -> bool {
+        self.reasons & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME) != 0
+    }
 }
 
 /// Turns a file reference number into a full path.
@@ -390,8 +423,7 @@ impl Watcher for UsnWatcher {
         let mut buf = vec![0u8; 1 << 20];
         // One resolve costs ~109 µs, and Phase 0 measured ~3 records per change,
         // so collapsing by FRN first is most of the work saved.
-        // frn -> (is_dir, parent_frn)
-        let mut seen: HashMap<u64, (bool, u64)> = HashMap::new();
+        let mut seen: HashMap<u64, Seen> = HashMap::new();
 
         loop {
             let returned = match self.volume.ioctl(
@@ -427,7 +459,7 @@ impl Watcher for UsnWatcher {
                 match parse(&buf[off..returned]) {
                     Some((rec, len)) => {
                         col.bump_records();
-                        seen.entry(rec.frn).or_insert((rec.is_dir, rec.parent_frn));
+                        seen.entry(rec.frn).or_default().add(&rec);
                         off += len;
                     }
                     None => break,
@@ -445,47 +477,74 @@ impl Watcher for UsnWatcher {
         // Resolving a parent is worth caching: a batch of deletions from one
         // directory would otherwise pay ~109 µs each for the same answer.
         let mut parents: HashMap<u64, Option<String>> = HashMap::new();
-
-        for (frn, (is_dir, parent_frn)) in seen {
-            if is_dir {
-                // A *live* directory's record says nothing about its contents;
-                // the files inside it produce their own records.
-                if resolve(self.volume.0, frn).is_some() {
-                    continue;
-                }
-                // A directory that no longer resolves was deleted — and its
-                // files' records are unrecoverable here, because their parent
-                // (this directory) is gone too. Skipping it, which the first
-                // version did, made `rm -rf` on a tree produce *zero* changes.
-                // The one thing still resolvable is the directory's own parent:
-                // report it dirty, and the consumer compares the index's idea
-                // of its subdirectories against the disk.
-                let dir = parents.entry(parent_frn).or_insert_with(|| {
-                    resolve(self.volume.0, parent_frn).and_then(|p| relative_to_dir(&self.root, &p))
+        let root = &self.root;
+        let hint = self.volume.0;
+        // Every directory the entry was in, marked dirty: re-listing one
+        // against the index is how something that left it is found, since the
+        // journal will not name what left.
+        let mut mark_parents = |col: &mut Collector, seen: &Seen| {
+            for p in &seen.parents {
+                let dir = parents.entry(*p).or_insert_with(|| {
+                    resolve(hint, *p).and_then(|full| relative_to_dir(root, &full))
                 });
                 if let Some(d) = dir {
                     col.insert_dir(d.clone());
                 }
-                continue;
             }
-            if let Some(full) = resolve(self.volume.0, frn) {
-                // Outside the watched root is the common case, not an error:
-                // the journal covers the whole volume, so most records are for
-                // files nothing here cares about.
-                if let Some(rel) = relative_to(&self.root, &full) {
-                    col.insert_path(rel);
+        };
+
+        for (frn, s) in seen {
+            let here = resolve(hint, frn);
+            if s.is_dir {
+                match here {
+                    // Renamed or moved to where it is now. Nothing inside it
+                    // produced a record — the files' own entries were never
+                    // touched — so the whole tree goes to the consumer to
+                    // walk, and the directory it left goes in dirty, which is
+                    // how its old name is found gone. A directory moved out
+                    // of the watched root resolves outside it: only the
+                    // second half applies.
+                    Some(full) if s.renamed() => {
+                        if let Some(rel) = relative_to(root, &full) {
+                            col.insert_tree(rel);
+                        }
+                        mark_parents(&mut col, &s);
+                    }
+                    // Any other record of a live directory is about the
+                    // directory itself; files created inside it report
+                    // themselves.
+                    Some(_) => {}
+                    // Deleted — and its files' records are unrecoverable here,
+                    // because their parent (this directory) is gone too.
+                    // Skipping it, which the first version did, made `rm -rf`
+                    // on a tree produce *zero* changes. The one thing still
+                    // resolvable is the directory's own parent: report it
+                    // dirty, and the consumer compares the index's idea of its
+                    // subdirectories against the disk.
+                    None => mark_parents(&mut col, &s),
                 }
                 continue;
             }
-
-            // Gone, so it cannot be asked its name. The containing directory
-            // usually still exists; re-listing it against the index is what
-            // identifies what disappeared.
-            let dir = parents.entry(parent_frn).or_insert_with(|| {
-                resolve(self.volume.0, parent_frn).and_then(|p| relative_to_dir(&self.root, &p))
-            });
-            if let Some(d) = dir {
-                col.insert_dir(d.clone());
+            match here {
+                Some(full) => {
+                    // Outside the watched root is the common case, not an
+                    // error: the journal covers the whole volume, so most
+                    // records are for files nothing here cares about.
+                    if let Some(rel) = relative_to(root, &full) {
+                        col.insert_path(rel);
+                    }
+                    // A rename or a move leaves its old name behind in the
+                    // index unless the directory it left is looked at. Missed
+                    // before, so every renamed file stayed live under its old
+                    // name until the hourly sweep found it gone.
+                    if s.renamed() {
+                        mark_parents(&mut col, &s);
+                    }
+                }
+                // Gone, so it cannot be asked its name. The containing
+                // directory usually still exists; re-listing it against the
+                // index is what identifies what disappeared.
+                None => mark_parents(&mut col, &s),
             }
         }
 

@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::CONTROL_DIR;
 use crate::applier::Applier;
 use crate::fs::{FileSystem, Result};
-use crate::index::Hash;
+use crate::index::ContentHash;
 use crate::versions::VersionVector;
 
 /// Files at or below this go whole, inside a bundle. Above it, block by block.
@@ -83,7 +83,7 @@ pub struct BundledFile {
     pub content: Option<Vec<u8>>,
     /// For a deletion: the hash of the content it removed. What lets "I deleted
     /// exactly the bytes you hold" win even when the histories have diverged.
-    pub was: Option<Hash>,
+    pub was: Option<ContentHash>,
     pub version: VersionVector,
 }
 
@@ -123,12 +123,37 @@ pub fn route_for(size: u64) -> Route {
     }
 }
 
+/// The hash of one block of a large file.
+///
+/// Not a content hash, and its own type so it cannot be used as one: a hash
+/// derived from block hashes once stood in for a file's content hash in a
+/// conflict, and both machines won it. See [`crate::index::ContentHash`].
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlockHash([u8; 32]);
+
+impl BlockHash {
+    /// The hash of one block's bytes.
+    pub fn of(block: &[u8]) -> Self {
+        Self(*blake3::hash(block).as_bytes())
+    }
+
+    /// Bytes this program stored as a block hash, read back as one.
+    pub fn from_stored(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for BlockHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short: String = self.0[..4].iter().map(|b| format!("{b:02x}")).collect();
+        write!(f, "block#{short}")
+    }
+}
+
 /// Splits a buffer into block hashes.
-pub fn block_map(content: &[u8]) -> Vec<Hash> {
-    content
-        .chunks(BLOCK)
-        .map(|c| *blake3::hash(c).as_bytes())
-        .collect()
+pub fn block_map(content: &[u8]) -> Vec<BlockHash> {
+    content.chunks(BLOCK).map(BlockHash::of).collect()
 }
 
 fn join(root: &Path, rel: &str) -> PathBuf {
@@ -153,7 +178,7 @@ pub fn partial_path(root: &Path, rel: &str) -> PathBuf {
 ///
 /// `None` when the file ends before the block starts — which is the ordinary
 /// answer for a partial file that has not received this block yet, not an error.
-fn hash_block_at<F: FileSystem>(fs: &F, path: &Path, index: u32) -> Result<Option<Hash>> {
+fn hash_block_at<F: FileSystem>(fs: &F, path: &Path, index: u32) -> Result<Option<BlockHash>> {
     let buf = match fs.read_at(path, index as u64 * BLOCK as u64, BLOCK) {
         Ok(b) => b,
         Err(e) if e.is_not_found() => return Ok(None),
@@ -162,7 +187,7 @@ fn hash_block_at<F: FileSystem>(fs: &F, path: &Path, index: u32) -> Result<Optio
     if buf.is_empty() {
         return Ok(None);
     }
-    Ok(Some(*blake3::hash(&buf).as_bytes()))
+    Ok(Some(BlockHash::of(&buf)))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +246,25 @@ impl<'a, F: FileSystem> Sender<'a, F> {
 
         for path in paths {
             taken += 1;
-            let content = match self.fs.read(&join(&self.root, path)) {
+            let full = join(&self.root, path);
+            // The index said this file was small, and it may since have grown:
+            // a log indexed at ten kilobytes is not read whole into memory at
+            // ten gigabytes on the strength of that. Skipped like a file that
+            // vanished — the next scan records its size, and the session after
+            // sends it by block map.
+            match self.fs.metadata(&full) {
+                Ok(m) if m.len > budget.max(BUNDLE_TARGET) as u64 => {
+                    vanished += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) if e.is_not_found() => {
+                    vanished += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            let content = match self.fs.read(&full) {
                 Ok(c) => c,
                 Err(e) if e.is_not_found() => {
                     vanished += 1;
@@ -241,15 +284,26 @@ impl<'a, F: FileSystem> Sender<'a, F> {
     }
 
     /// The block hashes of a large file, for the receiver to compare against.
+    pub fn block_map_of(&self, path: &str) -> Result<Vec<BlockHash>> {
+        Ok(self.block_map_and_hash(path)?.0)
+    }
+
+    /// The block hashes of a large file and the content hash of the same bytes.
     ///
     /// Read a block at a time. Hashing a 20 GiB file must not cost 20 GiB of
     /// memory, and this is called on every large file that differs.
-    pub fn block_map_of(&self, path: &str) -> Result<Vec<Hash>> {
+    ///
+    /// The content hash comes from the same reads as the blocks, so it is the
+    /// hash of exactly what the map describes, even when the file changes
+    /// while it is being read. It is the number reconciliation and conflict
+    /// resolution speak in; nothing derived from the block hashes is.
+    pub fn block_map_and_hash(&self, path: &str) -> Result<(Vec<BlockHash>, ContentHash)> {
         let full = join(&self.root, path);
         let len = self.fs.metadata(&full)?.len;
         let count = len.div_ceil(BLOCK as u64);
 
         let mut out = Vec::with_capacity(count as usize);
+        let mut whole = blake3::Hasher::new();
         for i in 0..count {
             let buf = self.fs.read_at(&full, i * BLOCK as u64, BLOCK)?;
             if buf.is_empty() {
@@ -258,23 +312,38 @@ impl<'a, F: FileSystem> Sender<'a, F> {
                 // notices, and the next session re-reconciles.
                 break;
             }
-            out.push(*blake3::hash(&buf).as_bytes());
+            out.push(BlockHash::of(&buf));
+            whole.update(&buf);
+        }
+        Ok((out, ContentHash::finish(&whole)))
+    }
+
+    /// The requested blocks, by index. Every one of them in memory at once, so
+    /// for a handful — a session serves a peer's requests through
+    /// [`Sender::block`], one at a time.
+    pub fn blocks(&self, path: &str, indices: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(indices.len());
+        for &i in indices {
+            if let Some(buf) = self.block(path, i)? {
+                out.push((i, buf));
+            }
         }
         Ok(out)
     }
 
-    /// The requested blocks, by index. One block in memory at a time.
-    pub fn blocks(&self, path: &str, indices: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
-        let full = join(&self.root, path);
-        let mut out = Vec::with_capacity(indices.len());
-        for &i in indices {
-            let buf = self.fs.read_at(&full, i as u64 * BLOCK as u64, BLOCK)?;
-            if buf.is_empty() {
-                continue;
-            }
-            out.push((i, buf));
+    /// One block of a file, or `None` past its end — or once the file has gone,
+    /// which on a live folder is routine between a block map and the request
+    /// that follows it. The peer's own check notices what never arrived.
+    pub fn block(&self, path: &str, index: u32) -> Result<Option<Vec<u8>>> {
+        match self
+            .fs
+            .read_at(&join(&self.root, path), index as u64 * BLOCK as u64, BLOCK)
+        {
+            Ok(buf) if buf.is_empty() => Ok(None),
+            Ok(buf) => Ok(Some(buf)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(out)
     }
 }
 
@@ -298,7 +367,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
     /// case, a file edited in one place keeping every other block. The
     /// **partial** covers the other one: a transfer that was cut off last time
     /// and should not start over.
-    pub fn missing_blocks(&self, path: &str, want: &[Hash]) -> Result<Vec<u32>> {
+    pub fn missing_blocks(&self, path: &str, want: &[BlockHash]) -> Result<Vec<u32>> {
         Ok(self
             .locate(path, want)?
             .into_iter()
@@ -324,15 +393,23 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
             self.fs.create_dir_all(parent)?;
         }
         for (index, data) in blocks {
-            self.fs
-                .write_at(&part, *index as u64 * BLOCK as u64, data)?;
+            let at = *index as u64 * BLOCK as u64;
+            self.fs.write_at(&part, at, data)?;
+            // A short block is the file's last, so the partial ends with it.
+            // Left longer — staged for an older, bigger version of the file —
+            // the last block read back would run on into that version's bytes,
+            // never match its hash, and be fetched again every session: measured
+            // live as a 335 MB .pdb stuck at "осталось 1" for hours.
+            if data.len() < BLOCK {
+                self.fs.set_len(&part, at + data.len() as u64)?;
+            }
         }
         Ok(())
     }
 
     /// Bytes already staged towards `want`. What a resumed transfer will not
     /// ask for again.
-    pub fn staged_bytes(&self, path: &str, want: &[Hash]) -> Result<u64> {
+    pub fn staged_bytes(&self, path: &str, want: &[BlockHash]) -> Result<u64> {
         let part = partial_path(&self.root, path);
         let mut total = 0u64;
         for (i, h) in want.iter().enumerate() {
@@ -353,7 +430,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
     /// saying so beats writing a file with a hole in it and recording it as
     /// done. Nothing is touched in that case, so the next session simply
     /// continues.
-    pub fn finish(&self, path: &str, want: &[Hash], applier: &Applier<'_, F>) -> Result<bool> {
+    pub fn finish(&self, path: &str, want: &[BlockHash], applier: &Applier<'_, F>) -> Result<bool> {
         let located = self.locate(path, want)?;
         if located.iter().any(|s| s.is_none()) {
             return Ok(false);
@@ -362,7 +439,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
         let dest = join(&self.root, path);
         let part = partial_path(&self.root, path);
         let fs = self.fs;
-        let wanted: Vec<Hash> = want.to_vec();
+        let wanted: Vec<BlockHash> = want.to_vec();
 
         // Lazily consumed inside `write_streamed`, so the file passes through
         // one block at a time and never exists whole in memory.
@@ -375,7 +452,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
             // Re-checked here, not only in `locate`. The source can change
             // between the two, and a wrong byte written under the right name is
             // the one failure this whole design exists to prevent.
-            if blake3::hash(&buf).as_bytes() != &wanted[i] {
+            if BlockHash::of(&buf) != wanted[i] {
                 return Err(crate::fs::Error::Io(std::io::Error::other(format!(
                     "block {i} changed under the transfer"
                 ))));
@@ -402,7 +479,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
     /// Everything is decided by hashing what is on disk against the wanted map,
     /// so a partial left over from an older version of the file needs no
     /// special handling — its blocks simply do not match and are re-fetched.
-    fn locate(&self, path: &str, want: &[Hash]) -> Result<Vec<Option<Source>>> {
+    fn locate(&self, path: &str, want: &[BlockHash]) -> Result<Vec<Option<Source>>> {
         let dest = join(&self.root, path);
         let part = partial_path(&self.root, path);
         let mut out = Vec::with_capacity(want.len());

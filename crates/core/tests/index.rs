@@ -1,6 +1,7 @@
 //! Index behaviour, particularly the two secondary tables that exist because
 //! neither platform's change feed is self-describing.
 
+use syncapp_core::index::ContentHash;
 use syncapp_core::index::{FileMeta, Index};
 use syncapp_core::net::PeerId;
 
@@ -9,7 +10,7 @@ fn meta(id: u64, hash_byte: u8, size: u64) -> FileMeta {
         size,
         mtime_ns: 1_700_000_000_000_000_000,
         file_id: id,
-        content_hash: [hash_byte; 32],
+        content_hash: ContentHash::from_stored([hash_byte; 32]),
         version: 1,
         generation: 1,
         flags: 0,
@@ -81,13 +82,20 @@ fn finds_every_path_with_the_same_content() {
     ing.put(1, "different.bin", &meta(3, 0x66, 4096)).unwrap();
     ing.commit().unwrap();
 
-    let mut hits = index.by_hash(&[0x55; 32]).unwrap();
+    let mut hits = index
+        .by_hash(&ContentHash::from_stored([0x55; 32]))
+        .unwrap();
     hits.sort();
     assert_eq!(
         hits,
         vec![(1, "copy.bin".to_string()), (1, "original.bin".to_string())]
     );
-    assert!(index.by_hash(&[0x99; 32]).unwrap().is_empty());
+    assert!(
+        index
+            .by_hash(&ContentHash::from_stored([0x99; 32]))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -107,7 +115,12 @@ fn removing_clears_the_secondary_tables() {
     // A stale id or hash entry would resurrect a deleted file as a phantom
     // rename source, so these matter as much as the primary row.
     assert_eq!(index.path_of(1, 99).unwrap(), None);
-    assert!(index.by_hash(&[0x33; 32]).unwrap().is_empty());
+    assert!(
+        index
+            .by_hash(&ContentHash::from_stored([0x33; 32]))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -150,6 +163,26 @@ fn detects_change_from_stat_alone() {
     // An unknown id on either side is not evidence of a change: FAT32 and
     // network mounts do not always provide one.
     assert!(m.looks_unchanged(1000, m.mtime_ns, 0));
+}
+
+/// A live row carrying the tombstone sentinel is damage, not a content hash,
+/// and the stat tuple must not be allowed to certify it. Left trusted, the
+/// bytes never move again, so nothing rereads them and the row reconciles as
+/// zeros against the peer's real hash for ever — 297 files that re-fetched
+/// every session between two byte-for-byte identical folders.
+#[test]
+fn rehashes_a_live_row_whose_hash_is_the_tombstone_sentinel() {
+    let damaged = meta(5, 0x00, 1000);
+    assert!(
+        !damaged.is_deleted(),
+        "the row is live, only its hash is wrong"
+    );
+    assert!(!damaged.looks_unchanged(1000, damaged.mtime_ns, 5));
+
+    // The identical row with any real hash is still trusted: this must not
+    // become a reason to reread every file.
+    let healthy = meta(5, 0x01, 1000);
+    assert!(healthy.looks_unchanged(1000, healthy.mtime_ns, 5));
 }
 
 /// Deletions are found by marking, not by remembering every path the walk saw —
@@ -209,10 +242,11 @@ fn sweeping_removes_only_what_the_scan_missed() {
     // it *reconciles* as the sentinel, or it would look like the file it
     // replaced.
     assert_eq!(
-        gone.content_hash, [1u8; 32],
+        gone.content_hash,
+        ContentHash::from_stored([1u8; 32]),
         "the deleted hash was not kept"
     );
-    assert_eq!(gone.recon_hash(), syncapp_core::index::TOMBSTONE_HASH);
+    assert_eq!(gone.claim(), syncapp_core::index::Claim::Deleted);
     assert!(
         index
             .get(1, "gone_d")
@@ -324,4 +358,93 @@ fn survives_reopen() {
     let index = Index::open_default(&path).unwrap();
     assert_eq!(index.get(1, "persist.txt").unwrap(), Some(m));
     assert_eq!(index.path_of(1, 7).unwrap().as_deref(), Some("persist.txt"));
+}
+
+/// The secondary tables follow an overwrite: an edited file is no longer found
+/// under the hash it used to have, and a file that moved keeps its id when
+/// the place it left is swept after the place it went to was written — the
+/// order a full scan does them in.
+#[test]
+fn an_overwrite_leaves_no_stale_secondary_rows() {
+    let (_dir, index) = open();
+    let mut ing = index.ingest().unwrap();
+    ing.put(1, "a.txt", &meta(0, 0x11, 1)).unwrap();
+    ing.put(1, "p.txt", &meta(5, 0x33, 1)).unwrap();
+    ing.commit().unwrap();
+
+    let mut ing = index.ingest().unwrap();
+    ing.put(1, "a.txt", &meta(0, 0x22, 2)).unwrap();
+    ing.put(1, "q.txt", &meta(5, 0x33, 1)).unwrap();
+    let vv = ing.get_version(1, "p.txt").unwrap();
+    ing.tombstone(1, "p.txt", 1, 1, ContentHash::from_stored([0x33; 32]), &vv)
+        .unwrap();
+    ing.commit().unwrap();
+
+    assert!(
+        index
+            .by_hash(&ContentHash::from_stored([0x11; 32]))
+            .unwrap()
+            .is_empty(),
+        "the old hash still names the edited file"
+    );
+    assert_eq!(
+        index
+            .by_hash(&ContentHash::from_stored([0x22; 32]))
+            .unwrap(),
+        vec![(1, "a.txt".to_string())]
+    );
+    assert_eq!(
+        index
+            .by_hash(&ContentHash::from_stored([0x33; 32]))
+            .unwrap(),
+        vec![(1, "q.txt".to_string())]
+    );
+    assert_eq!(
+        index.path_of(1, 5).unwrap().as_deref(),
+        Some("q.txt"),
+        "sweeping the old place took the moved file's id with it"
+    );
+}
+
+/// What lies directly in a directory, without reading the subtrees beside it.
+///
+/// Names that sort around the separator are the trap: `b-c.txt` and `b.txt`
+/// come before `b/...` bytewise and `b0` after it, so a skip past `b/` that is
+/// off by one either swallows a sibling or loops on the subdirectory.
+#[test]
+fn children_lists_files_and_steps_over_subdirectories() {
+    let (_dir, index) = open();
+    let mut ing = index.ingest().unwrap();
+    let paths = [
+        "top.txt",
+        "a/b-c.txt",
+        "a/b.txt",
+        "a/b/deep/1.txt",
+        "a/b/deep/2.txt",
+        "a/b/x.txt",
+        "a/b0",
+        "a/c/y.txt",
+        "a/z.txt",
+        "ab/elsewhere.txt",
+    ];
+    for (i, p) in paths.iter().enumerate() {
+        ing.put(1, p, &meta(i as u64 + 1, i as u8, 1)).unwrap();
+    }
+    ing.put(2, "a/other-folder.txt", &meta(99, 9, 1)).unwrap();
+    ing.commit().unwrap();
+
+    let (files, dirs) = index.children(1, "a").unwrap();
+    let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(names, ["a/b-c.txt", "a/b.txt", "a/b0", "a/z.txt"]);
+    assert_eq!(dirs, ["b", "c"]);
+
+    let (files, dirs) = index.children(1, "").unwrap();
+    let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(names, ["top.txt"]);
+    assert_eq!(dirs, ["a", "ab"]);
+
+    let (files, dirs) = index.children(1, "a/b/deep").unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(dirs.is_empty());
+    assert_eq!(index.children(1, "missing").unwrap(), (vec![], vec![]));
 }

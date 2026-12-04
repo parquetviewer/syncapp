@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::{FolderId, Hash, Index, Result};
+use crate::index::{Claim, FolderId, Index, Result};
 
 /// Commutative 256-bit summary of a set of entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,10 +48,10 @@ impl Fingerprint {
 
     /// The contribution one entry makes. Depends on both the path and the
     /// content, so a file that moved and a file that changed are both visible.
-    pub fn of(path: &str, hash: &Hash) -> Self {
+    pub fn of(path: &str, claim: &Claim) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(path.as_bytes());
-        h.update(hash);
+        h.update(&claim.fingerprint_bytes());
         let b = *h.finalize().as_bytes();
         Fingerprint([
             u64::from_le_bytes(b[0..8].try_into().unwrap()),
@@ -118,15 +118,28 @@ pub fn live_in(index: &Index, folder: FolderId, range: &Range) -> Result<(u64, u
 
 /// One immediate child of a prefix, summarised the way a whole range is.
 ///
-/// `name` is the subfolder's name, or empty for the files lying directly in
-/// the prefix. `files` counts live ones; the fingerprint covers tombstones
+/// A subfolder, by name; or one file lying directly in the prefix, by name,
+/// with `file` set; or — when there are more of those than
+/// [`FILES_LISTED`] — all of them together under the empty name. `files`
+/// counts live ones and `bytes` their size; the fingerprint covers tombstones
 /// too, like every other fingerprint here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildClaim {
     pub name: String,
+    pub file: bool,
     pub files: u64,
+    pub bytes: u64,
     pub fingerprint: Fingerprint,
 }
+
+/// How many files lying directly in a prefix a search lists one by one.
+///
+/// The search used to stop at "the files in this folder differ", and the last
+/// step — which file — was a person's: on 2026-10-12 that meant comparing 156
+/// names and sizes by hand to find the one 68 KB file two machines disagreed
+/// about. One by one up to this many, which bounds the frame; past it, a
+/// folder that big is named and the person narrows it.
+pub const FILES_LISTED: usize = 1000;
 
 /// One summary per immediate child of a range, in a single pass over it.
 ///
@@ -141,31 +154,63 @@ pub fn children_in(index: &Index, folder: FolderId, range: &Range) -> Result<Vec
     // `lo` is "prefix/" for a subfolder and empty for the whole folder, so
     // what follows it is the path relative to the prefix.
     let skip = range.lo.len();
-    let mut acc: std::collections::BTreeMap<String, (u64, Fingerprint)> =
+    let mut dirs: std::collections::BTreeMap<String, ChildClaim> =
         std::collections::BTreeMap::new();
+    let mut direct: Vec<ChildClaim> = Vec::new();
     index.for_range(folder, &range.lo, range.hi.as_deref(), |path, meta| {
         let rel = path.get(skip..).unwrap_or("");
-        let name = match rel.find('/') {
-            Some(i) => &rel[..i],
-            None => "",
+        let live = !meta.is_deleted();
+        let one = ChildClaim {
+            name: String::new(),
+            file: false,
+            files: u64::from(live),
+            bytes: if live { meta.size } else { 0 },
+            fingerprint: Fingerprint::of(path, &meta.claim()),
         };
-        let e = acc
-            .entry(name.to_string())
-            .or_insert((0, Fingerprint::ZERO));
-        if !meta.is_deleted() {
-            e.0 += 1;
+        match rel.find('/') {
+            Some(i) => {
+                let e = dirs
+                    .entry(rel[..i].to_string())
+                    .or_insert_with(|| ChildClaim {
+                        name: rel[..i].to_string(),
+                        file: false,
+                        files: 0,
+                        bytes: 0,
+                        fingerprint: Fingerprint::ZERO,
+                    });
+                e.files += one.files;
+                e.bytes += one.bytes;
+                e.fingerprint.add(one.fingerprint);
+            }
+            None => direct.push(ChildClaim {
+                name: rel.to_string(),
+                file: true,
+                ..one
+            }),
         }
-        e.1.add(Fingerprint::of(path, &meta.recon_hash()));
         Ok(())
     })?;
-    Ok(acc
-        .into_iter()
-        .map(|(name, (files, fingerprint))| ChildClaim {
-            name,
-            files,
-            fingerprint,
-        })
-        .collect())
+    let mut out: Vec<ChildClaim> = dirs.into_values().collect();
+    if direct.len() > FILES_LISTED {
+        let mut all = ChildClaim {
+            name: String::new(),
+            file: false,
+            files: 0,
+            bytes: 0,
+            fingerprint: Fingerprint::ZERO,
+        };
+        for f in &direct {
+            all.files += f.files;
+            all.bytes += f.bytes;
+            all.fingerprint.add(f.fingerprint);
+        }
+        out.push(all);
+    } else {
+        out.extend(direct);
+    }
+    // One order on both sides: the comparison walks the two lists together.
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
 }
 
 /// Half-open range of paths: `lo` included, `hi` excluded. `hi` of `None` runs
@@ -228,7 +273,7 @@ pub struct RangeClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRef {
     pub path: String,
-    pub hash: Hash,
+    pub hash: Claim,
 }
 
 /// Everything one side has to say about a range.
@@ -285,7 +330,7 @@ pub const SPLIT: usize = 16;
 pub struct Divergence {
     /// Paths the peer has that we do not, or holds different content for.
     /// The hash is theirs.
-    pub theirs: BTreeMap<String, Hash>,
+    pub theirs: BTreeMap<String, Claim>,
     /// Paths we have that the peer does not, or holds different content for.
     pub ours: BTreeSet<String>,
 }
@@ -433,9 +478,8 @@ impl<'a> Reconciler<'a> {
 
             // Split by *our own* item counts, so each piece carries a comparable
             // share of what we hold. The other side simply uses our boundaries.
-            for sub in self.split(&theirs.range, SPLIT)? {
-                out.claims.push(self.claim_for(sub)?);
-            }
+            out.claims
+                .extend(self.split_claims(&theirs.range, SPLIT, mine.count)?);
         }
 
         if out.is_empty() {
@@ -453,10 +497,16 @@ impl<'a> Reconciler<'a> {
     /// Both directions come out of this: anything of theirs we lack or hold
     /// differently, and anything of ours they did not mention.
     fn absorb_items(&mut self, range: &Range, items: &[ItemRef]) -> Result<()> {
-        let theirs: BTreeMap<&str, &Hash> =
-            items.iter().map(|i| (i.path.as_str(), &i.hash)).collect();
+        // Only what the listing's own range covers. An honest listing never
+        // strays outside it; one that does would otherwise reach past a sync
+        // aimed at one subfolder and have this side fetch whatever it named.
+        let theirs: BTreeMap<&str, &Claim> = items
+            .iter()
+            .filter(|i| range.contains(&i.path))
+            .map(|i| (i.path.as_str(), &i.hash))
+            .collect();
 
-        let mut mine: BTreeMap<String, Hash> = BTreeMap::new();
+        let mut mine: BTreeMap<String, Claim> = BTreeMap::new();
         self.for_range(range, |path, hash| {
             mine.insert(path.to_string(), *hash);
             Ok(())
@@ -508,40 +558,50 @@ impl<'a> Reconciler<'a> {
         Ok(out)
     }
 
-    /// Cuts a range into at most `k` pieces of roughly equal item count.
+    /// Cuts a range into at most `k` pieces of roughly equal item count, and
+    /// summarises each, in one pass.
     ///
-    /// Boundaries are taken from our own entries, so a range holding nothing on
-    /// this side yields the range unchanged and the other side does the
-    /// splitting instead.
-    fn split(&self, range: &Range, k: usize) -> Result<Vec<Range>> {
-        let mut paths: Vec<String> = Vec::new();
-        self.for_range(range, |path, _| {
-            paths.push(path.to_string());
+    /// `count` is how many entries this side holds in the range — the claim
+    /// the caller just made over it. Boundaries are taken from our own
+    /// entries, so a range holding nothing on this side comes back whole and
+    /// the other side does the splitting instead.
+    ///
+    /// The first version collected every path in the range before choosing
+    /// boundaries, then summarised each piece in a pass of its own. At the top
+    /// of a two-million-file folder that is two hundred megabytes of strings
+    /// held at once, on every sync where anything at all had changed, and
+    /// three passes where two will do. Cutting while counting keeps one
+    /// piece's summary in hand at a time.
+    fn split_claims(&self, range: &Range, k: usize, count: u64) -> Result<Vec<RangeClaim>> {
+        if count <= k as u64 {
+            // Too few to split usefully; listing is the next step anyway.
+            return Ok(vec![self.claim_for(range.clone())?]);
+        }
+        let per = count.div_ceil(k as u64);
+        let piece = |lo: String| RangeClaim {
+            range: Range { lo, hi: None },
+            count: 0,
+            fingerprint: Fingerprint::ZERO,
+        };
+        let mut out = Vec::with_capacity(k);
+        let mut cur = piece(range.lo.clone());
+        self.for_range(range, |path, hash| {
+            // The piece is full: this entry opens the next one, and is its
+            // boundary — exactly where the old two-step split cut.
+            if cur.count == per {
+                let next = piece(path.to_string());
+                let mut done = std::mem::replace(&mut cur, next);
+                done.range.hi = Some(path.to_string());
+                out.push(done);
+            }
+            cur.count += 1;
+            cur.fingerprint.add(Fingerprint::of(path, hash));
             Ok(())
         })?;
-
-        if paths.len() <= k {
-            // Too few to split usefully; listing is the next step anyway.
-            return Ok(vec![range.clone()]);
-        }
-
-        let per = paths.len().div_ceil(k);
-        let mut out = Vec::with_capacity(k);
-        let mut lo = range.lo.clone();
-        let mut i = per;
-        while i < paths.len() {
-            let hi = paths[i].clone();
-            out.push(Range {
-                lo: lo.clone(),
-                hi: Some(hi.clone()),
-            });
-            lo = hi;
-            i += per;
-        }
-        out.push(Range {
-            lo,
-            hi: range.hi.clone(),
-        });
+        // Whatever the last piece holds, it runs to the end of the range, so
+        // the pieces partition it exactly even if the count was out of date.
+        cur.range.hi = range.hi.clone();
+        out.push(cur);
         Ok(out)
     }
 
@@ -549,11 +609,11 @@ impl<'a> Reconciler<'a> {
     /// step O(files) and defeat the entire algorithm.
     fn for_range<F>(&self, range: &Range, mut f: F) -> Result<()>
     where
-        F: FnMut(&str, &Hash) -> Result<()>,
+        F: FnMut(&str, &Claim) -> Result<()>,
     {
         self.index
             .for_range(self.folder, &range.lo, range.hi.as_deref(), |path, meta| {
-                f(path, &meta.recon_hash())
+                f(path, &meta.claim())
             })
     }
 }

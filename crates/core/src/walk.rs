@@ -82,13 +82,52 @@ pub fn walk_with(
     threads: usize,
     rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
 ) -> Walk {
+    walk_from(root, root.to_path_buf(), threads, rules)
+}
+
+/// Walks one subdirectory, `dir`, relative to the folder `root`: the entries
+/// come out with folder-relative paths, and the folder's rules apply as they
+/// would in a full walk — the directory itself included, so a tree moved to
+/// a place the rules ignore is not walked at all.
+///
+/// For a directory that moved, whose files the change feed cannot name. See
+/// [`crate::watcher::Changes::trees`].
+pub fn walk_under(
+    root: &Path,
+    dir: &str,
+    threads: usize,
+    rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
+) -> Walk {
+    let start = full_path(root, dir);
+    let ignored = is_control_path(dir)
+        || rules
+            .as_ref()
+            .is_some_and(|r| r.matches_dir(Path::new(dir)));
+    if ignored || !start.is_dir() {
+        // Nothing to walk: an empty walk, so callers need no special case.
+        let (_tx, rx) = sync_channel::<ScanEntry>(1);
+        return Walk {
+            rx,
+            stats: Arc::new(WalkStats::default()),
+            handle: None,
+        };
+    }
+    walk_from(root, start, threads, rules)
+}
+
+fn walk_from(
+    root: &Path,
+    start: PathBuf,
+    threads: usize,
+    rules: Option<std::sync::Arc<crate::ignore_rules::IgnoreRules>>,
+) -> Walk {
     let (tx, rx) = sync_channel::<ScanEntry>(QUEUE);
     let stats = Arc::new(WalkStats::default());
     let root = root.to_path_buf();
     let thread_stats = Arc::clone(&stats);
 
     let handle = std::thread::spawn(move || {
-        WalkBuilder::new(&root)
+        WalkBuilder::new(&start)
             .threads(threads)
             .hidden(false)
             .parents(false)
@@ -105,16 +144,19 @@ pub fn walk_with(
             .filter_entry({
                 let root = root.clone();
                 move |e| {
-                    if e.depth() == 1 && e.file_name() == crate::CONTROL_DIR {
-                        return false;
-                    }
-                    let Some(rules) = &rules else { return true };
-                    if e.depth() == 0 {
-                        return true; // the root itself is never a rule's subject
-                    }
+                    // Judged by the path from the folder root, not by depth:
+                    // a walk can start below the root, and `.syncapp` is only
+                    // the engine's at the top.
                     let Ok(rel) = e.path().strip_prefix(&root) else {
                         return true;
                     };
+                    if rel.as_os_str().is_empty() {
+                        return true; // the root itself is never a rule's subject
+                    }
+                    if rel == Path::new(crate::CONTROL_DIR) {
+                        return false;
+                    }
+                    let Some(rules) = &rules else { return true };
                     let is_dir = e.file_type().is_some_and(|t| t.is_dir());
                     if is_dir {
                         !rules.matches_dir(rel)
@@ -310,6 +352,54 @@ pub fn is_control_path(rel: &str) -> bool {
     }
 }
 
+/// Whether a path that arrived from a peer names something inside the folder,
+/// and something this machine may be asked to write, delete or read there.
+///
+/// Every path off the wire is joined onto the folder root before anything is
+/// done with it, and a join does not confine. `..` climbs out of the folder,
+/// an absolute path or a drive letter replaces the root outright, and on
+/// Windows a backslash is a separator that splitting on `/` never saw. With
+/// none of that checked, a paired machine — compromised, or simply running a
+/// bug — could write into the Startup folder, delete through a tombstone for
+/// `../`, or read the device key through a block request, none of which
+/// pairing for one folder was ever meant to allow.
+///
+/// The engine's own directory is refused too: a peer has no business in this
+/// machine's trash, quarantine or partial transfers.
+pub fn is_safe_rel(rel: &str) -> bool {
+    // Comfortably above any real path, and a bound on what a peer can make
+    // this side allocate per name.
+    const MAX: usize = 4096;
+    if rel.is_empty() || rel.len() > MAX || rel.contains('\0') {
+        return false;
+    }
+    // On Windows a backslash separates and a colon names a drive or a data
+    // stream. Elsewhere both are ordinary characters in a file name.
+    if cfg!(windows) && rel.contains(['\\', ':']) {
+        return false;
+    }
+    let sane = rel.split('/').all(|c| {
+        !c.is_empty() && c != "." && c != ".." && !(cfg!(windows) && is_windows_device(c))
+    });
+    sane && !is_control_path(rel)
+}
+
+/// `CON`, `NUL`, `COM1` and the rest, with or without an extension: names
+/// Windows opens as devices rather than files, wherever they are.
+fn is_windows_device(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+}
+
 pub fn stat_entry(root: &Path, rel: &str) -> Option<ScanEntry> {
     let full = full_path(root, rel);
     let meta = std::fs::metadata(&full).ok()?;
@@ -326,7 +416,7 @@ pub fn stat_entry(root: &Path, rel: &str) -> Option<ScanEntry> {
 
 /// Reads and hashes a file. The scanner calls this only when stat says
 /// something moved.
-pub fn hash_file(root: &Path, entry: &ScanEntry) -> std::io::Result<crate::index::Hash> {
+pub fn hash_file(root: &Path, entry: &ScanEntry) -> std::io::Result<crate::index::ContentHash> {
     let path = full_path(root, &entry.path);
     // Phase 0: small files are faster read whole, and blake3's parallel path
     // must not be used inside an already-parallel context — it splits
@@ -334,12 +424,12 @@ pub fn hash_file(root: &Path, entry: &ScanEntry) -> std::io::Result<crate::index
     const SMALL: u64 = 256 * 1024;
     if entry.size <= SMALL {
         let buf = std::fs::read(&path)?;
-        Ok(*blake3::hash(&buf).as_bytes())
+        Ok(crate::index::ContentHash::of(&buf))
     } else {
         let f = std::fs::File::open(&path)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(f)?;
-        Ok(*hasher.finalize().as_bytes())
+        Ok(crate::index::ContentHash::finish(&hasher))
     }
 }
 
