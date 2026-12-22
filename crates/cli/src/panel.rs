@@ -60,6 +60,17 @@ pub struct PeerView {
     pub files_sent: u64,
     pub deletions_applied: u64,
     pub conflicts: u64,
+    /// Files the last sync asked this peer for and was told it could not
+    /// send: being written as they were read, or held open by a program
+    /// there. The sync finished without them; the next one asks again.
+    pub unsent: u64,
+    /// Which, up to what the session kept. The same names sync after sync
+    /// are a program writing into the folder — a line for `.syncignore`.
+    pub unsent_files: Vec<String>,
+    /// Files the last sync brought, or asked to delete, that this machine
+    /// could not touch: held open here, or a name this disk does not allow.
+    pub blocked: u64,
+    pub blocked_files: Vec<String>,
     /// Which paths those were — a sample, up to what the session kept.
     ///
     /// The number alone sends a human looking through their whole folder for
@@ -450,6 +461,10 @@ impl Status {
                 "files_sent": p.files_sent,
                 "deletions_applied": p.deletions_applied,
                 "conflicts": p.conflicts,
+                "unsent": p.unsent,
+                "unsent_files": p.unsent_files,
+                "blocked": p.blocked,
+                "blocked_files": p.blocked_files,
                 "conflict_files": p.conflict_files.iter().map(|c| json!({
                     "path": c.path,
                     "we_kept": c.we_kept,

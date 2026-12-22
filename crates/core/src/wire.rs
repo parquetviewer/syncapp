@@ -38,10 +38,42 @@ use crate::transfer;
 /// see which; 12 gave [`Frame::BlockMap`] the content hash, so a conflict
 /// over a large file is decided on the same number by both sides; 13 gave
 /// every version vector the hash of the bytes it was edited from, so an edit
-/// of exactly what the other side holds is not mistaken for a rival. A peer
+/// of exactly what the other side holds is not mistaken for a rival; 14 added
+/// [`Frame::Unsent`], so a file that was asked for and cannot be sent is
+/// answered for rather than passed over in silence; 15 put the name of the
+/// conversation in front of every frame — see [`Talk`] — so two
+/// conversations opened at once are told apart instead of being fed into one
+/// session. A peer
 /// speaking an older version would decode the new shapes as plausible
 /// nonsense, which is exactly what the version byte exists to prevent.
-pub const VERSION: u8 = 13;
+pub const VERSION: u8 = 15;
+
+/// Which conversation a frame belongs to.
+///
+/// Two machines can each open a conversation with the other at the same
+/// instant — a sync one way, the check that follows a sync the other — and
+/// nothing in a frame used to say which of the two it was part of. Both ends
+/// keep one session per peer, so both conversations ran through it: a check
+/// answered by a session in the middle of opening a sync, which said its one
+/// goodbye there and then, and a greeting taken by a session that was waiting
+/// for a check's answer. Each end then waited for a reply the other had
+/// already given to the other conversation.
+///
+/// The name is the number its opener picked and who the opener was. Always
+/// from the point of view of whoever holds the value: `ours` on the machine
+/// that opened the conversation, not `ours` on the other. On the wire the same
+/// fact is written relative to the sender, and [`decode_in`] turns it round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Talk {
+    pub id: u64,
+    pub ours: bool,
+}
+
+/// The header byte after the version: no conversation named, one the sender
+/// opened, or one the receiver opened.
+const UNNAMED: u8 = 0;
+const SENDERS: u8 = 1;
+const RECEIVERS: u8 = 2;
 
 /// Refuses to allocate for a length a peer merely claims.
 ///
@@ -123,6 +155,22 @@ pub enum Frame {
         path: String,
         blocks: Vec<(u32, Vec<u8>)>,
     },
+
+    /// "You asked for these, and they are not coming in this conversation."
+    ///
+    /// Every path in a [`Frame::Want`] is answered: with its bytes, with its
+    /// deletion, or with this. So is a [`Frame::WantBlocks`] for a file that
+    /// can no longer supply them. The side that asked is counting — it will
+    /// not ask for the next wave, say it is finished, or apply the deletions
+    /// that wait for the end of the session while a single answer is still
+    /// owed — and for a long time the only answer to "that file changed while
+    /// I was reading it" was to say nothing. On a folder somebody is working
+    /// in, some file always has: measured live as every sync ending in
+    /// "сессия зависла без ответа", and deletions that never crossed at all.
+    ///
+    /// Not an error and not a deletion. The file is there, or was never this
+    /// folder's to give; the next session asks again and finds out which.
+    Unsent { paths: Vec<String> },
 
     /// How big the sender's folder is, in reply to a [`Frame::Hello`].
     ///
@@ -215,6 +263,7 @@ impl Frame {
             Frame::BlockMap { .. } => "blockmap",
             Frame::WantBlocks { .. } => "wantblocks",
             Frame::Blocks { .. } => "blocks",
+            Frame::Unsent { .. } => "unsent",
             Frame::Folder { .. } => "folder",
             Frame::Audit { .. } => "audit",
             Frame::Locate { .. } => "locate",
@@ -225,21 +274,42 @@ impl Frame {
     }
 }
 
-/// Encodes a frame: one version byte, then the body.
+/// Encodes a frame that belongs to no named conversation: what a session
+/// driven by hand sends, with no hub to name it.
 pub fn encode(frame: &Frame) -> Result<Vec<u8>> {
+    encode_in(None, frame)
+}
+
+/// Encodes a frame: the version byte, the conversation it belongs to, then
+/// the body.
+pub fn encode_in(talk: Option<Talk>, frame: &Frame) -> Result<Vec<u8>> {
     let body = postcard::to_allocvec(frame).map_err(|e| Error::Malformed(e.to_string()))?;
-    if body.len() + 1 > MAX_FRAME {
-        return Err(Error::TooLarge(body.len() + 1));
+    let head = if talk.is_some() { 10 } else { 2 };
+    if body.len() + head > MAX_FRAME {
+        return Err(Error::TooLarge(body.len() + head));
     }
-    let mut out = Vec::with_capacity(body.len() + 1);
+    let mut out = Vec::with_capacity(body.len() + head);
     out.push(VERSION);
+    match talk {
+        None => out.push(UNNAMED),
+        Some(t) => {
+            out.push(if t.ours { SENDERS } else { RECEIVERS });
+            out.extend_from_slice(&t.id.to_le_bytes());
+        }
+    }
     out.extend_from_slice(&body);
     Ok(out)
 }
 
 /// Decodes a frame, refusing anything this build does not understand.
 pub fn decode(bytes: &[u8]) -> Result<Frame> {
-    let (&version, body) = bytes.split_first().ok_or(Error::Empty)?;
+    decode_in(bytes).map(|(_, frame)| frame)
+}
+
+/// Decodes a frame and the conversation it was sent in, the latter as the
+/// *reader* holds it: one the sender opened is not ours.
+pub fn decode_in(bytes: &[u8]) -> Result<(Option<Talk>, Frame)> {
+    let (&version, rest) = bytes.split_first().ok_or(Error::Empty)?;
     if version != VERSION {
         // Caught rather than guessed at: postcard is not self-describing, so a
         // mismatched version decoded anyway would produce plausible nonsense.
@@ -248,7 +318,26 @@ pub fn decode(bytes: &[u8]) -> Result<Frame> {
     if bytes.len() > MAX_FRAME {
         return Err(Error::TooLarge(bytes.len()));
     }
-    postcard::from_bytes(body).map_err(|e| Error::Malformed(e.to_string()))
+    let short = || Error::Malformed("frame ends inside its header".into());
+    let (&who, rest) = rest.split_first().ok_or_else(short)?;
+    let (talk, body) = match who {
+        UNNAMED => (None, rest),
+        SENDERS | RECEIVERS => {
+            let (id, body) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+            let talk = Talk {
+                id: u64::from_le_bytes(*id),
+                ours: who == RECEIVERS,
+            };
+            (Some(talk), body)
+        }
+        other => {
+            return Err(Error::Malformed(format!(
+                "conversation marker {other} is not one this build knows"
+            )));
+        }
+    };
+    let frame = postcard::from_bytes(body).map_err(|e| Error::Malformed(e.to_string()))?;
+    Ok((talk, frame))
 }
 
 impl From<Frame> for crate::net::Message {

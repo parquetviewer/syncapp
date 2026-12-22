@@ -338,6 +338,16 @@ impl FileSystem for SimFs {
         Ok(())
     }
 
+    fn create_dir(&self, path: &Path) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.step()?;
+        if path.parent().is_some_and(|p| !s.dirs.contains(p)) {
+            return Err(Error::NotFound(path.display().to_string()));
+        }
+        s.dirs.insert(path.to_path_buf());
+        Ok(())
+    }
+
     fn create_dir_all(&self, path: &Path) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         s.step()?;

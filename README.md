@@ -12,7 +12,7 @@ MacBook on ordinary Wi-Fi. The largest controlled run brought 1 778 539 files an
 85.27 GiB to byte-identical agreement on both sides, verified by sampled
 SHA-256.
 
-Status: working and in daily use. 258 tests.
+Status: working and in daily use. 290 tests.
 
 ```
 cargo build --release

@@ -9,7 +9,7 @@ use syncapp_core::net::{Message, PeerId};
 use syncapp_core::recon::{Batch, Fingerprint, ItemRef, Listing, Msg, Range, RangeClaim};
 use syncapp_core::transfer::{Bundle, BundledFile};
 use syncapp_core::versions::VersionVector;
-use syncapp_core::wire::{Error, Frame, VERSION, decode, encode};
+use syncapp_core::wire::{Error, Frame, Talk, VERSION, decode, decode_in, encode, encode_in};
 
 fn hash(n: u8) -> ContentHash {
     ContentHash::from_stored([n; 32])
@@ -106,6 +106,9 @@ fn every_frame_survives_a_round_trip() {
         blocks: vec![block(1), block(2), block(3)],
         hash: hash(4),
         version: vv(&[(7, 42)]),
+    });
+    roundtrip(Frame::Unsent {
+        paths: vec!["logs/app.log".into(), "profile/places.sqlite".into()],
     });
     roundtrip(Frame::WantBlocks {
         path: "big.bin".into(),
@@ -265,4 +268,43 @@ fn a_bundle_sized_frame_encodes() {
         bytes.len()
     );
     assert_eq!(decode(&bytes).expect("decode"), frame);
+}
+
+/// A frame says which conversation it is part of, and says it from the
+/// sender's side: what the sender calls its own, the reader must not.
+#[test]
+fn a_conversation_name_travels_and_changes_sides() {
+    let frame = Frame::Want {
+        paths: vec!["a.txt".into()],
+    };
+    for ours in [true, false] {
+        let sent = Talk {
+            id: 0xDEAD_BEEF_0000_0001,
+            ours,
+        };
+        let bytes = encode_in(Some(sent), &frame).unwrap();
+        let (got, back) = decode_in(&bytes).unwrap();
+        assert_eq!(back, frame);
+        assert_eq!(
+            got,
+            Some(Talk {
+                id: sent.id,
+                ours: !ours
+            })
+        );
+        // A reader that does not care about names still gets the frame.
+        assert_eq!(decode(&bytes).unwrap(), frame);
+    }
+    // No name at all is a thing a frame can say too.
+    let bytes = encode(&frame).unwrap();
+    assert_eq!(decode_in(&bytes).unwrap(), (None, frame.clone()));
+
+    // A marker this build does not know is refused, not guessed at, and so
+    // is a frame that ends inside its own header.
+    let mut odd = encode_in(Some(Talk { id: 1, ours: true }), &frame).unwrap();
+    odd[1] = 9;
+    assert!(matches!(decode_in(&odd), Err(Error::Malformed(_))));
+    let named = encode_in(Some(Talk { id: 1, ours: true }), &frame).unwrap();
+    assert!(matches!(decode_in(&named[..5]), Err(Error::Malformed(_))));
+    assert!(matches!(decode_in(&[VERSION]), Err(Error::Malformed(_))));
 }

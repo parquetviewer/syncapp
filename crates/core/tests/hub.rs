@@ -484,6 +484,305 @@ fn an_audit_after_a_finished_sync_still_finishes() {
     assert_eq!(located.same, 1, "one child: the files in the root");
 }
 
+/// One side opens a check at the very instant the other opens a sync.
+///
+/// Not a rare race: both follow from the same event. A panel sync is followed
+/// by a check the moment the sync's session finishes, and a sync the other
+/// machine has been holding back behind that session is released by the same
+/// goodbye. Measured live on the Windows/macOS pair, 2026-12-15: the button
+/// pressed on both panels a few seconds apart, and every time one machine sat
+/// in "жду ответа" until the stall detector gave up on it two minutes later.
+/// The check's question was answered by the session that had just opened the
+/// sync, which said its one goodbye there and then; the sync's greeting
+/// landed on the session waiting for the check's answer and turned it into
+/// half of a sync. Two conversations, one session at each end.
+///
+/// Each conversation now carries its own name, the two ends agree without
+/// asking which of two crossing ones goes first, and the one that waited is
+/// opened again when the first is over.
+#[test]
+fn a_check_and_a_sync_opened_at_the_same_instant_both_finish() {
+    let fs = RealFs::new();
+    for seed in 1..=40u64 {
+        for checker_is_a in [true, false] {
+            let net = jittery(seed);
+            let (a, b) = (peer("a", &net), peer("b", &net));
+            put(&a.root, &[("one.txt", b"1")]);
+            reindex(&a);
+            reindex(&b);
+            let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+            let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root);
+            hb.sync_with(&b.net, a.device).unwrap();
+            run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+            assert!(
+                ha.idle() && hb.idle(),
+                "seed {seed}: the first sync did not finish"
+            );
+
+            // News on both sides, so the sync that crosses the check has
+            // something to show for having run.
+            put(&a.root, &[("late_a.txt", b"a's news")]);
+            put(&b.root, &[("late_b.txt", b"b's news")]);
+            reindex(&a);
+            reindex(&b);
+
+            if checker_is_a {
+                ha.audit_with(&a.net, b.device).unwrap();
+                hb.sync_with(&b.net, a.device).unwrap();
+            } else {
+                hb.audit_with(&b.net, a.device).unwrap();
+                ha.sync_with(&a.net, b.device).unwrap();
+            }
+            run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+            let what = format!(
+                "seed {seed}, check opened by {}",
+                if checker_is_a { "a" } else { "b" }
+            );
+            assert!(
+                ha.idle() && hb.idle(),
+                "{what}: a session never finished (a idle: {}, b idle: {})",
+                ha.idle(),
+                hb.idle()
+            );
+            let all = vec![
+                "late_a.txt".to_string(),
+                "late_b.txt".to_string(),
+                "one.txt".to_string(),
+            ];
+            assert_eq!(names(&a.root), all, "{what}: the sync did not reach a");
+            assert_eq!(names(&b.root), all, "{what}: the sync did not reach b");
+            let (checker, other) = if checker_is_a {
+                (&ha, b.device)
+            } else {
+                (&hb, a.device)
+            };
+            assert!(
+                checker.peer_totals(&other).audit.is_some(),
+                "{what}: the check was never answered"
+            );
+        }
+    }
+}
+
+/// Two checks, or a check and a search, crossing the same way.
+#[test]
+fn two_short_conversations_opened_at_the_same_instant_both_finish() {
+    let fs = RealFs::new();
+    for seed in 1..=40u64 {
+        let net = jittery(seed);
+        let (a, b) = (peer("a", &net), peer("b", &net));
+        put(&a.root, &[("one.txt", b"1")]);
+        reindex(&a);
+        reindex(&b);
+        let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+        let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root);
+        hb.sync_with(&b.net, a.device).unwrap();
+        run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+
+        ha.audit_with(&a.net, b.device).unwrap();
+        hb.audit_with(&b.net, a.device).unwrap();
+        run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+        assert!(
+            ha.idle() && hb.idle(),
+            "seed {seed}: two checks crossed and one never finished"
+        );
+        assert!(
+            ha.peer_totals(&b.device).audit.is_some_and(|v| v.agree),
+            "seed {seed}"
+        );
+        assert!(
+            hb.peer_totals(&a.device).audit.is_some_and(|v| v.agree),
+            "seed {seed}"
+        );
+
+        ha.locate_with_in(&a.net, b.device, "").unwrap();
+        hb.audit_with(&b.net, a.device).unwrap();
+        run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+        assert!(
+            ha.idle() && hb.idle(),
+            "seed {seed}: a search and a check crossed and one never finished"
+        );
+        assert!(
+            ha.peer_totals(&b.device).locate.is_some(),
+            "seed {seed}: the search was never answered"
+        );
+    }
+}
+
+/// A network that delivers everything, once — but in any order on odd seeds,
+/// as the real one does: every message is its own QUIC stream, and the last
+/// frame of one conversation can arrive behind the first of the next.
+fn jittery(seed: u64) -> SimNet {
+    SimNet::with_faults(
+        seed,
+        Faults {
+            max_delay: if seed % 2 == 1 { 4 } else { 0 },
+            ..Faults::perfect()
+        },
+    )
+}
+
+/// The live sequence whole: the button pressed on both machines at once, and
+/// each following its sync with a check as soon as it has nothing in flight,
+/// which is what the daemon does. Five conversations between two machines,
+/// every one of them opened without knowing what the other is about to open.
+#[test]
+fn both_buttons_pressed_at_once_run_to_the_end() {
+    let fs = RealFs::new();
+    for seed in 1..=60u64 {
+        let net = jittery(seed);
+        let (a, b) = (peer("a", &net), peer("b", &net));
+        put(&a.root, &[("from_a.txt", b"a's news")]);
+        put(&b.root, &[("from_b.txt", b"b's news")]);
+        reindex(&a);
+        reindex(&b);
+        let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+        let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root);
+
+        ha.sync_with(&a.net, b.device).unwrap();
+        hb.sync_with(&b.net, a.device).unwrap();
+        let (mut a_checked, mut b_checked) = (false, false);
+        let mut steps = 0;
+        while steps < MAX_STEPS {
+            let stepped = net.step();
+            steps += usize::from(stepped);
+            let handled = ha.pump(&a.net).unwrap() + hb.pump(&b.net).unwrap();
+            if !a_checked && ha.idle() {
+                a_checked = true;
+                ha.audit_with(&a.net, b.device).unwrap();
+            }
+            if !b_checked && hb.idle() {
+                b_checked = true;
+                hb.audit_with(&b.net, a.device).unwrap();
+            }
+            if !stepped && handled == 0 && net.in_flight() == 0 {
+                break;
+            }
+        }
+
+        assert!(
+            a_checked && b_checked && ha.idle() && hb.idle(),
+            "seed {seed}: stuck (a checked {a_checked}, idle {}; b checked {b_checked}, idle {})",
+            ha.idle(),
+            hb.idle()
+        );
+        let both = vec!["from_a.txt".to_string(), "from_b.txt".to_string()];
+        assert_eq!(names(&a.root), both, "seed {seed}: a did not converge");
+        assert_eq!(names(&b.root), both, "seed {seed}: b did not converge");
+        for (hub, other, who) in [(&ha, b.device, "a"), (&hb, a.device, "b")] {
+            let verdict = hub.peer_totals(&other).audit;
+            assert!(
+                verdict.is_some_and(|v| v.agree),
+                "seed {seed}: {who}'s check did not come back in agreement"
+            );
+        }
+    }
+}
+
+/// What is left of a conversation that is over starts nothing.
+///
+/// A frame from the middle of a conversation this hub never saw begin, or an
+/// answer to one it never opened, used to be "a peer dialling in": it got a
+/// session of its own, which had nothing to say and nobody to hear from, and
+/// stood in front of every real conversation until the stall detector cleared
+/// it two minutes later.
+#[test]
+fn a_leftover_frame_opens_no_session() {
+    use syncapp_core::net::Message;
+    use syncapp_core::wire::{Frame, Talk, encode_in};
+
+    let fs = RealFs::new();
+    let net = SimNet::new(3);
+    let (a, b) = (peer("a", &net), peer("b", &net));
+    put(&a.root, &[("one.txt", b"1")]);
+    reindex(&a);
+    reindex(&b);
+    let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+
+    let send = |talk: Talk, frame: Frame| {
+        let bytes = encode_in(Some(talk), &frame).unwrap();
+        b.net.send(&a.device, Message::new(bytes)).unwrap();
+    };
+    // From the middle of a conversation b says it opened.
+    send(
+        Talk { id: 7, ours: true },
+        Frame::Want {
+            paths: vec!["one.txt".into()],
+        },
+    );
+    send(Talk { id: 7, ours: true }, Frame::Done);
+    // And an "answer" in a conversation a is supposed to have opened, which
+    // it never did — even one shaped like an opening.
+    let greeting = syncapp_core::session::Session::new(&fs, &b.index, FOLDER, &b.root)
+        .start()
+        .unwrap()
+        .remove(0);
+    send(Talk { id: 9, ours: false }, greeting);
+
+    while net.step() {
+        ha.pump(&a.net).unwrap();
+    }
+    ha.pump(&a.net).unwrap();
+
+    let stats = ha.stats();
+    assert_eq!(stats.sessions_started, 0, "a leftover was given a session");
+    assert_eq!(stats.frames_dropped, 3);
+    assert!(ha.idle() && !ha.is_active(&b.device));
+    assert_eq!(b.net.inbox_len(), 0, "a leftover was answered");
+}
+
+/// A peer that gives up on a conversation and opens another is believed: the
+/// session that was answering the first one is replaced, not left to wait for
+/// the rest of it while the new one is fed into it.
+#[test]
+fn a_peer_that_opens_again_replaces_the_conversation_it_left() {
+    use syncapp_core::net::Message;
+    use syncapp_core::wire::{Talk, encode_in};
+
+    let fs = RealFs::new();
+    for seed in 1..=10u64 {
+        let net = jittery(seed);
+        let (a, b) = (peer("a", &net), peer("b", &net));
+        put(&b.root, &[("from_b.txt", b"b's news")]);
+        reindex(&a);
+        reindex(&b);
+        let mut ha = Hub::new(&fs, &a.index, FOLDER, &a.root);
+        let mut hb = Hub::new(&fs, &b.index, FOLDER, &b.root);
+
+        // The start of a conversation whose rest never comes: b restarted,
+        // or gave up on it.
+        let greeting = syncapp_core::session::Session::new(&fs, &b.index, FOLDER, &b.root)
+            .start()
+            .unwrap()
+            .remove(0);
+        let bytes = encode_in(Some(Talk { id: 1, ours: true }), &greeting).unwrap();
+        b.net.send(&a.device, Message::new(bytes)).unwrap();
+        while net.step() {
+            ha.pump(&a.net).unwrap();
+        }
+        ha.pump(&a.net).unwrap();
+        assert!(
+            ha.is_active(&b.device),
+            "seed {seed}: the half-open session is the premise"
+        );
+        // Whatever a said back to the conversation that is gone.
+        while b.net.try_recv().unwrap().is_some() {}
+
+        hb.sync_with(&b.net, a.device).unwrap();
+        run(&net, &mut [(&a, &mut ha), (&b, &mut hb)]);
+        assert_eq!(
+            names(&a.root),
+            vec!["from_b.txt".to_string()],
+            "seed {seed}: the new conversation did not sync"
+        );
+        assert!(
+            ha.idle() && hb.idle(),
+            "seed {seed}: the new conversation never finished"
+        );
+    }
+}
+
 /// A batch the guard refused can be let through from the holding side
 /// without restarting anything: the approval is bounded to that batch, spent
 /// by the session that deletes under it, and the note the other side received

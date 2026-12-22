@@ -103,6 +103,13 @@ impl FileSystem for RealFs {
         Ok(())
     }
 
+    fn create_dir(&self, path: &Path) -> Result<()> {
+        match std::fs::create_dir(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            other => Ok(other?),
+        }
+    }
+
     fn create_dir_all(&self, path: &Path) -> Result<()> {
         std::fs::create_dir_all(path)?;
         Ok(())

@@ -48,27 +48,38 @@ pub struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    /// Loads `<root>/.syncignore`. `None` when the file does not exist —
+    /// Loads `<root>/.syncignore`. `Ok(None)` when the file does not exist —
     /// the common case, and the zero-cost one.
     ///
-    /// A file that exists but fails to parse still yields rules: gitignore
-    /// syntax has no fatal errors, bad lines are skipped, which matches what
-    /// git itself does and never turns a typo into "sync everything".
-    pub fn load(root: &Path) -> Option<IgnoreRules> {
-        let file = root.join(IGNORE_FILE);
-        if !file.is_file() {
-            return None;
-        }
+    /// **An error when it exists and cannot be read.** That used to be treated
+    /// as absence, and absence means "sync everything": an editor holding the
+    /// file open for the moment a scan began was enough to index, and offer to
+    /// the other machine, every `.git` and `node_modules` the rules exist to
+    /// keep home. A caller that cannot have the rules has to wait for them.
+    ///
+    /// A line that does not parse is skipped and the rest still apply, which is
+    /// what git does. It, too, used to switch off every rule in the file.
+    pub fn try_load(root: &Path) -> std::io::Result<Option<IgnoreRules>> {
+        let text = match std::fs::read(root.join(IGNORE_FILE)) {
+            Ok(b) => b,
+            Err(e) if crate::walk::is_absent(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let text = String::from_utf8_lossy(&text);
         let mut b = GitignoreBuilder::new(root);
-        // An I/O error reading the file is reported by `add`; treat it the
-        // same as absence rather than guessing at rules that cannot be read.
-        if b.add(&file).is_some() {
-            return None;
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let _ = b.add_line(None, line);
         }
-        match b.build() {
+        Ok(match b.build() {
             Ok(gi) if gi.num_ignores() > 0 => Some(IgnoreRules { gi }),
             _ => None,
-        }
+        })
+    }
+
+    /// [`IgnoreRules::try_load`] for a caller with nothing to protect: rules
+    /// that cannot be read are reported as none.
+    pub fn load(root: &Path) -> Option<IgnoreRules> {
+        Self::try_load(root).ok().flatten()
     }
 
     /// Whether `rel` — an index-style path, forward slashes — is ignored.

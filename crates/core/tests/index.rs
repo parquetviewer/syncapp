@@ -448,3 +448,52 @@ fn children_lists_files_and_steps_over_subdirectories() {
     assert!(dirs.is_empty());
     assert_eq!(index.children(1, "missing").unwrap(), (vec![], vec![]));
 }
+
+/// One pass gives what three separate ones do.
+#[test]
+fn totals_agree_with_the_separate_counts() {
+    let (dir, mut index) = open();
+    let mut ing = index.ingest().unwrap();
+    for i in 0..50u64 {
+        ing.put(1, &format!("f{i:02}"), &meta(i + 1, i as u8 + 1, i * 10))
+            .unwrap();
+    }
+    ing.put(2, "elsewhere", &meta(99, 9, 7)).unwrap();
+    ing.commit().unwrap();
+    // Everything older than generation 2 goes, but for what is vouched for.
+    let gone = index
+        .sweep_stale_where(1, 2, device(), |p| Ok(p < "f20"))
+        .unwrap();
+    assert_eq!(gone, 20);
+
+    let t = index.totals(1).unwrap();
+    assert_eq!((t.files, t.tombstones), (30, 20));
+    assert_eq!(t.files, index.count(1).unwrap());
+    assert_eq!(t.bytes, index.total_bytes(1).unwrap());
+    assert_eq!(t.tombstones, index.count_tombstones(1).unwrap());
+
+    // A small file is not worth compacting, whatever is in it.
+    let file = dir.path().join("index.redb");
+    assert_eq!(index.compact_if_bloated(&file).unwrap(), None);
+}
+
+/// A sweep that cannot ask about a path concludes nothing about any of them.
+#[test]
+fn a_sweep_that_cannot_look_buries_nothing() {
+    use syncapp_core::index::Error;
+    let (_dir, index) = open();
+    let mut ing = index.ingest().unwrap();
+    for i in 0..5u64 {
+        ing.put(1, &format!("f{i}"), &meta(i + 1, 1, 1)).unwrap();
+    }
+    ing.commit().unwrap();
+    let r = index.sweep_stale_where(1, 2, device(), |p| {
+        if p == "f3" {
+            Err(Error::Unreachable("unplugged".into()))
+        } else {
+            Ok(true)
+        }
+    });
+    assert!(r.is_err());
+    assert_eq!(index.count(1).unwrap(), 5);
+}

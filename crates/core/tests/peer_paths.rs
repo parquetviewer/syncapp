@@ -232,8 +232,13 @@ fn blocks_are_served_only_for_files_the_folder_offers() {
         "unindexed.bin",
         ".syncapp/x",
     ] {
-        assert!(
-            ask(&mut session, refused).is_empty(),
+        // Declined, and in the same words whatever the reason: the answer
+        // carries no bytes and does not say whether the file exists.
+        assert_eq!(
+            ask(&mut session, refused),
+            vec![Frame::Unsent {
+                paths: vec![refused.to_string()]
+            }],
             "{refused} was served"
         );
     }

@@ -157,6 +157,40 @@ struct Incoming {
 /// while the link is moving.
 pub const BLOCKS_IN_FLIGHT: usize = 64;
 
+/// How many times a file is read before this session gives up sending it.
+///
+/// A read is thrown away when the file's stat moved under it — somebody wrote
+/// while it was being read. The window is a single read wide, so one retry
+/// settles nearly everything, and a file that loses three in a row is being
+/// written faster than it can be read: no number of tries would send a
+/// version of it that still existed on arrival.
+pub const SERVE_ATTEMPTS: usize = 3;
+
+/// A file larger than this is read once per session, moved or not.
+///
+/// Reading is how a moving file is noticed, and for a large one the read is
+/// the cost: a virtual disk of tens of gigabytes that some program never
+/// stops writing would otherwise be hashed three times over in every session,
+/// with the peer waiting in silence throughout, to send nothing.
+pub const REREAD_MAX: u64 = 64 * 1024 * 1024;
+
+/// What this side has to say about one path a peer asked for.
+enum Offer {
+    /// A small file whole, or a deletion. Rides the bundle.
+    Bundled(transfer::BundledFile),
+    /// A large file's block map; the peer asks for the blocks it lacks.
+    Map(Frame),
+    /// Nothing, this session — and said, never implied. See
+    /// [`Frame::Unsent`].
+    Nothing,
+}
+
+/// One read of a file, in whichever shape it will travel.
+enum Payload {
+    Whole(Vec<u8>),
+    Blocks(Vec<transfer::BlockHash>),
+}
+
 /// A large file's block map, and which of its blocks are still to come.
 struct Pending {
     map: Vec<transfer::BlockHash>,
@@ -344,6 +378,25 @@ pub struct SessionStats {
     pub files_sent: u64,
     /// Blocks the peer already had, so they never crossed.
     pub blocks_skipped: u64,
+    /// Paths this side asked for and the peer answered with
+    /// [`Frame::Unsent`]: changing as they were read, held open by another
+    /// program, or no longer the peer's to give. Not received, and not a
+    /// failure — the session finished without them and the next one asks
+    /// again. A number that stays above zero sync after sync is a program
+    /// writing into the folder, and a rule for `.syncignore`.
+    pub unsent: u64,
+    /// Which paths those were, up to [`CONFLICT_SAMPLE`] of them.
+    pub unsent_paths: Vec<String>,
+    /// The same seen from the serving side: paths the peer asked for that
+    /// this side declined to send.
+    pub declined: u64,
+    /// Files this side was given and could not put in place, or was told to
+    /// delete and could not: held open by a program here, a name this disk
+    /// does not allow. Left exactly as they were; the next session tries
+    /// again. The counterpart of `unsent` on this end.
+    pub blocked: u64,
+    /// Which paths those were, up to [`CONFLICT_SAMPLE`] of them.
+    pub blocked_paths: Vec<String>,
     /// Deletions announced to the peer.
     pub deletions_sent: u64,
     /// Deletions applied here: files moved to the trash. A tombstone recorded
@@ -491,6 +544,11 @@ pub struct Session<'a, F: FileSystem> {
     /// The folder's `.syncignore`, loaded once per session so both directions
     /// of the exchange agree with the scanner about what does not exist.
     rules: Option<crate::ignore_rules::IgnoreRules>,
+    /// Why the rules could not be read, when they could not. Nothing is
+    /// exchanged without them: see [`crate::ignore_rules::IgnoreRules::try_load`].
+    rules_unread: Option<String>,
+    /// How names are spelled on this disk. See [`Session::spelled_otherwise`].
+    spellings: std::cell::RefCell<crate::walk::Spellings>,
     /// This machine's id, for recording an edit the index has not seen yet.
     /// See [`Session::freshen`].
     device: Option<PeerId>,
@@ -502,7 +560,10 @@ impl<'a, F: FileSystem> Session<'a, F> {
         // Loaded here rather than handed in: every caller would pass the same
         // thing, and the one that forgot would accept paths the scanner
         // refuses — exactly the asymmetry the rules exist to close.
-        let rules = crate::ignore_rules::IgnoreRules::load(&root);
+        let (rules, rules_unread) = match crate::ignore_rules::IgnoreRules::try_load(&root) {
+            Ok(r) => (r, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Self {
             fs,
             index,
@@ -533,8 +594,126 @@ impl<'a, F: FileSystem> Session<'a, F> {
             peer_bytes: 0,
             peer_done: false,
             rules,
+            rules_unread,
+            spellings: Default::default(),
             device: None,
         }
+    }
+
+    /// Refuses to go on without rules that exist and could not be read.
+    fn rules_known(&self) -> Result<()> {
+        match &self.rules_unread {
+            None => Ok(()),
+            Some(e) => Err(Error::Index(crate::index::Error::Unreachable(format!(
+                "{}: {e}",
+                crate::ignore_rules::IGNORE_FILE
+            )))),
+        }
+    }
+
+    /// Refuses to go on with a folder that is not there.
+    ///
+    /// Every path in it answers "not found" then, exactly as deleted files do:
+    /// asked for one, this side used to record its deletion and send that; and
+    /// a file arriving used to be put into a new folder of the same name.
+    fn folder_here(&self) -> Result<()> {
+        match self.fs.metadata(&self.root) {
+            Ok(m) if m.is_dir => Ok(()),
+            Err(e) if e.is_simulated_crash() => Err(e.into()),
+            Ok(_) | Err(_) => Err(Error::Index(crate::index::Error::Unreachable(
+                self.root.display().to_string(),
+            ))),
+        }
+    }
+
+    /// What `r` came to, or `None` with the path noted as blocked when the
+    /// disk here would not take, give up or even show this one file.
+    ///
+    /// One such file used to end the session. Everything after it in the
+    /// folder waited, the next session met it again in the same place, and
+    /// deletions, which go last, never happened at all.
+    fn or_blocked<T>(&mut self, path: &str, r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::Fs(e)) if !e.is_everyones() => {
+                self.folder_here()?;
+                self.stats.blocked += 1;
+                if self.stats.blocked_paths.len() < CONFLICT_SAMPLE {
+                    self.stats.blocked_paths.push(path.to_string());
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The name a file at `path` really has on disk, when it differs — in
+    /// case, which Windows and macOS do not tell apart and the index does.
+    fn spelled_otherwise(&self, path: &str) -> Option<String> {
+        self.spellings.borrow_mut().other(path, |dir| {
+            let at = if dir.is_empty() {
+                self.root.clone()
+            } else {
+                crate::walk::full_path(&self.root, dir)
+            };
+            Some(
+                self.fs
+                    .read_dir(&at)
+                    .ok()?
+                    .iter()
+                    .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Clears the way for a file whose name here is taken by another spelling
+    /// of it: the other side renamed `Notes.txt` to `notes.txt`, and on this
+    /// disk those are one place.
+    ///
+    /// The rename is carried out here too, so the new name is what ends up on
+    /// disk and the deletion of the old one, which follows, finds it gone
+    /// rather than finding the new file under it. A file there with other
+    /// content goes to the trash: it is about to be written over, and nobody
+    /// decided that about *it*.
+    fn settle_spelling(&mut self, path: &str, theirs: Claim) -> Result<()> {
+        let Some(want) = theirs.content() else {
+            return Ok(());
+        };
+        let live = |m: Option<FileMeta>| m.filter(|m| !m.is_deleted());
+        if live(self.index.get(self.folder, path)?).is_some()
+            || !self.fs.exists(&crate::walk::full_path(&self.root, path))
+        {
+            return Ok(());
+        }
+        // Once per level that differs, outermost first.
+        while let Some(actual) = self.spelled_otherwise(path) {
+            let at = |rel: &str| crate::walk::full_path(&self.root, rel);
+            let (a, p): (Vec<&str>, Vec<&str>) =
+                (actual.split('/').collect(), path.split('/').collect());
+            let level = (0..p.len())
+                .find(|i| a[*i] != p[*i])
+                .expect("the spellings differ");
+            let is_file = level + 1 == p.len();
+            if is_file {
+                self.freshen(&actual)?;
+            }
+            let same = !is_file
+                || live(self.index.get(self.folder, &actual)?)
+                    .is_some_and(|m| m.content_hash == want);
+            if same {
+                self.fs
+                    .rename(&at(&a[..=level].join("/")), &at(&p[..=level].join("/")))?;
+            } else {
+                Trash::new(&self.root).put(self.fs, &self.root, &actual)?;
+            }
+            self.spellings.borrow_mut().clear();
+            if self.spelled_otherwise(path).as_deref() == Some(actual.as_str()) {
+                // A disk that keeps the old spelling whatever it is asked.
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn ignored(&self, rel: &str) -> bool {
@@ -727,6 +906,8 @@ impl<'a, F: FileSystem> Session<'a, F> {
 
     /// Handles one frame and produces whatever should go back.
     pub fn handle(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        self.rules_known()?;
+        self.folder_here()?;
         self.stats.frames_in += 1;
         let out = match frame {
             Frame::Error(msg) => return Err(Error::Peer(msg)),
@@ -938,7 +1119,8 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 // Decided before a single block is asked for. A large file this
                 // side already has a newer version of is not worth a round trip,
                 // let alone the blocks.
-                match self.decide(&path, Claim::Live(their_hash), None, &version)? {
+                let verdict = self.decide(&path, Claim::Live(their_hash), None, &version);
+                match self.or_blocked(&path, verdict)?.unwrap_or(Verdict::Skip) {
                     Verdict::Skip => {
                         self.need.remove(&path);
                         self.finish_if_idle()?
@@ -961,7 +1143,11 @@ impl<'a, F: FileSystem> Session<'a, F> {
                             },
                         )])?;
                         let receiver = Receiver::new(self.fs, &self.root);
-                        let missing = receiver.missing_blocks(&path, &blocks)?;
+                        let missing = receiver.missing_blocks(&path, &blocks).map_err(Error::from);
+                        let Some(missing) = self.or_blocked(&path, missing)? else {
+                            self.need.remove(&path);
+                            return self.finish_blocked();
+                        };
                         self.stats.blocks_skipped += (blocks.len() - missing.len()) as u64;
                         self.incoming.insert(
                             path.clone(),
@@ -997,9 +1183,15 @@ impl<'a, F: FileSystem> Session<'a, F> {
             // there at all — is not read on a peer's say-so. Before, this was
             // the one request that went straight to the disk, and a peer could
             // read anything inside the folder or, with `..`, outside it.
+            //
+            // And answered whatever happens, like a `Want`: the peer keeps a
+            // window open for these blocks and a file waiting on them. One
+            // that cannot supply them any more — deleted, cut short, held
+            // open — gets an [`Frame::Unsent`] rather than silence.
             Frame::WantBlocks { path, indices } => {
                 if !self.serves(&path)? {
-                    Vec::new()
+                    self.stats.declined += 1;
+                    vec![Frame::Unsent { paths: vec![path] }]
                 } else {
                     let sender = Sender::new(self.fs, &self.root);
                     let mut out = Vec::new();
@@ -1009,9 +1201,18 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     // asks for more than the window, so a request past it is
                     // a peer trying to make this machine read a whole file
                     // into memory, and what is past the window is not owed.
+                    let mut short = false;
                     for index in indices.into_iter().take(BLOCKS_IN_FLIGHT) {
-                        let Some(data) = sender.block(&path, index)? else {
-                            continue;
+                        let data = match sender.block(&path, index) {
+                            Ok(Some(data)) => data,
+                            Err(e) if e.is_simulated_crash() => return Err(e.into()),
+                            // Past the end of what is there now, or not
+                            // readable. Either way the map the peer holds
+                            // describes a file this one no longer is.
+                            Ok(None) | Err(_) => {
+                                short = true;
+                                break;
+                            }
                         };
                         bytes += data.len();
                         frame.push((index, data));
@@ -1025,9 +1226,13 @@ impl<'a, F: FileSystem> Session<'a, F> {
                     }
                     if !frame.is_empty() {
                         out.push(Frame::Blocks {
-                            path,
+                            path: path.clone(),
                             blocks: frame,
                         });
+                    }
+                    if short {
+                        self.stats.declined += 1;
+                        out.push(Frame::Unsent { paths: vec![path] });
                     }
                     out
                 }
@@ -1039,6 +1244,36 @@ impl<'a, F: FileSystem> Session<'a, F> {
             Frame::Blocks { path, blocks } => {
                 let mut out = self.take_blocks(&path, blocks)?;
                 out.extend(self.finish_if_idle()?);
+                out
+            }
+
+            // The peer's answer for paths it is not sending: nothing is owed
+            // for them any more, so nothing waits on them. Whatever was
+            // staged of a large one stays for the session that asks again.
+            //
+            // Not asked for again in this session — `requested` still holds
+            // them — because whatever made the file unsendable a moment ago
+            // is still true now. The divergence is still there for the next
+            // session, which derives it afresh.
+            Frame::Unsent { paths } => {
+                for path in paths {
+                    if let Some(p) = self.pending_blocks.remove(&path) {
+                        self.blocks_asked = self.blocks_asked.saturating_sub(p.asked.len());
+                    }
+                    self.incoming.remove(&path);
+                    // Counted only when it was owed: a frame left over from
+                    // a conversation that has been replaced names paths this
+                    // one never asked for.
+                    if self.need.remove(&path).is_some() {
+                        self.stats.unsent += 1;
+                        if self.stats.unsent_paths.len() < CONFLICT_SAMPLE {
+                            self.stats.unsent_paths.push(path);
+                        }
+                    }
+                }
+                let mut out = self.ask_blocks();
+                out.extend(self.finish_if_idle()?);
+                out.extend(self.announce_hold());
                 out
             }
 
@@ -1213,93 +1448,228 @@ impl<'a, F: FileSystem> Session<'a, F> {
     ///
     /// Every answer carries the path's version vector, because the peer cannot
     /// decide what to do with a file without knowing its history.
+    ///
+    /// **Every path asked for is answered** — with its bytes, with its
+    /// deletion, or with a [`Frame::Unsent`] naming it. The peer is counting
+    /// the answers: it asks for nothing further and applies no deletion until
+    /// the last one is in. Passing over a file in silence, which is what this
+    /// did for one that had changed or gone since it was looked at, left the
+    /// peer waiting for the rest of the session's life.
     fn serve(&mut self, paths: &[String]) -> Result<Vec<Frame>> {
         let sender = Sender::new(self.fs, &self.root);
-        let mut small: Vec<String> = Vec::new();
         let mut out: Vec<Frame> = Vec::new();
         let mut bundle = transfer::Bundle::default();
+        let mut unsent: Vec<String> = Vec::new();
 
         for path in paths {
-            // What is on the disk now is what will be sent, so the index is
-            // brought up to it first. Otherwise the history sent with the bytes
-            // is the history of whatever the index last saw: an edit made since
-            // travelled labelled as the version before it, and the peer filed
-            // it as a file of unknown origin — a conflict with the very edit
-            // that followed it. See [`Session::freshen`].
-            if crate::walk::is_safe_rel(path)
-                && !versions::is_regenerable(path)
-                && !self.ignored(path)
-            {
-                self.freshen(path)?;
-            }
-            let Some(meta) = self.index.get(self.folder, path)? else {
-                // Never had it, or the tombstone has aged out. Nothing to say.
-                continue;
-            };
-            let version = self.index.version_of(self.folder, path)?;
-
-            if meta.is_deleted() {
-                // A deletion is a claim about a path like any other, and rides
-                // the same bundle. It carries no bytes and needs no block map.
-                bundle.files.push(transfer::BundledFile {
-                    path: path.clone(),
-                    content: None,
-                    was: Some(meta.content_hash),
-                    version,
-                });
-                self.stats.deletions_sent += 1;
-                continue;
-            }
-
-            match route_for(meta.size) {
-                Route::Bundled => small.push(path.clone()),
-                Route::Blocks => match sender.block_map_and_hash(path) {
-                    // Changed again since the look above: the history would
-                    // describe other bytes. The next session sends it.
-                    Ok((_, hash)) if self.device.is_some() && hash != meta.content_hash => {}
-                    Ok((blocks, hash)) => out.push(Frame::BlockMap {
-                        path: path.clone(),
-                        blocks,
-                        hash,
-                        version,
-                    }),
-                    // Gone since reconciliation. Routine on a live folder, and
-                    // the peer simply never receives it.
-                    Err(e) if e.is_not_found() => {}
-                    Err(e) => return Err(e.into()),
-                },
-            }
-        }
-
-        let mut sent = 0usize;
-        while sent < small.len() {
-            let (files, taken, _vanished) = sender.bundle(&small[sent..], BUNDLE_TARGET)?;
-            sent += taken;
-            for (path, content) in files {
-                if self.device.is_some()
-                    && self.index.get(self.folder, &path)?.map(|m| m.content_hash)
-                        != Some(ContentHash::of(&content))
-                {
-                    continue;
+            match self.offer(&sender, path)? {
+                Offer::Bundled(file) => {
+                    if file.content.is_none() {
+                        self.stats.deletions_sent += 1;
+                    }
+                    bundle.files.push(file);
+                    if bundle.bytes() >= BUNDLE_TARGET {
+                        self.stats.files_sent += bundle.files.len() as u64;
+                        out.push(Frame::Bundle(std::mem::take(&mut bundle)));
+                    }
                 }
-                let version = self.index.version_of(self.folder, &path)?;
-                bundle.files.push(transfer::BundledFile {
-                    path,
-                    content: Some(content),
-                    was: None,
-                    version,
-                });
-            }
-            if bundle.bytes() >= BUNDLE_TARGET {
-                self.stats.files_sent += bundle.files.len() as u64;
-                out.push(Frame::Bundle(std::mem::take(&mut bundle)));
+                Offer::Map(frame) => out.push(frame),
+                Offer::Nothing => unsent.push(path.clone()),
             }
         }
         if !bundle.is_empty() {
             self.stats.files_sent += bundle.files.len() as u64;
             out.push(Frame::Bundle(bundle));
         }
+        if !unsent.is_empty() {
+            self.stats.declined += unsent.len() as u64;
+            out.push(Frame::Unsent { paths: unsent });
+        }
         Ok(out)
+    }
+
+    /// What this side has to say about one path a peer asked for, read off
+    /// the disk as it is now.
+    ///
+    /// **What is on the disk is what is sent, and the index is made to say so
+    /// first.** The history travels with the bytes, and a history that
+    /// describes other bytes is worse than no answer: an edit made since the
+    /// index last looked travelled labelled as the version before it, and the
+    /// peer filed it as a file of unknown origin — a conflict with the very
+    /// edit that followed it. So the file is read once, and if that is not
+    /// what the index holds, the index is told — exactly as the change feed
+    /// would tell it, same scanner, same rules — before the version is read
+    /// back and attached.
+    ///
+    /// **One read, bracketed by two stats.** The bytes sent have to be bytes
+    /// that were all on the disk at one moment, and the row recorded for them
+    /// has to carry the stat of that moment or a later scan would trust a
+    /// hash the file no longer has. A stat that is the same before and after
+    /// the read is the evidence for both. One that moved means somebody wrote
+    /// in between, and the file is read again — [`SERVE_ATTEMPTS`] times in
+    /// all, which for a file written every few milliseconds is still nearly
+    /// always enough, because the window is one read wide. It used to be as
+    /// wide as the whole wave: every file was looked at first, large ones
+    /// hashed, and only then were the small ones read.
+    ///
+    /// **A file that will not hold still is declined, not waited for.** As is
+    /// one that cannot be read — held open by another program, which on
+    /// Windows is an error rather than an absence and used to end the session
+    /// for every file in it — and one this folder does not offer at all.
+    fn offer(&mut self, sender: &Sender<'_, F>, path: &str) -> Result<Offer> {
+        // Not this folder's to give: outside it, a cache each machine keeps
+        // for itself, or something the rules keep here.
+        if !crate::walk::is_safe_rel(path) || versions::is_regenerable(path) || self.ignored(path) {
+            return Ok(Offer::Nothing);
+        }
+        let full = crate::walk::full_path(&self.root, path);
+        let deletion = |meta: &FileMeta, version: VersionVector| {
+            // A deletion is a claim about a path like any other, and rides
+            // the same bundle. It carries no bytes and needs no block map.
+            Offer::Bundled(transfer::BundledFile {
+                path: path.to_string(),
+                content: None,
+                was: Some(meta.content_hash),
+                version,
+            })
+        };
+
+        for _ in 0..SERVE_ATTEMPTS {
+            let row = self.index.get(self.folder, path)?;
+            if self.device.is_none() {
+                // Without a device id nothing can be recorded, so the index
+                // is trusted as it stands — deletions included.
+                match &row {
+                    None => return Ok(Offer::Nothing),
+                    Some(m) if m.is_deleted() => {
+                        let version = self.index.version_of(self.folder, path)?;
+                        return Ok(deletion(m, version));
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            let found = match self.fs.metadata(&full) {
+                // Renamed in case only: what answers is the file under its new
+                // name, and it is offered under that one. This name is gone.
+                Ok(m)
+                    if !m.is_dir
+                        && row.is_none_or(|r| r.is_deleted())
+                        && self.spelled_otherwise(path).is_some() =>
+                {
+                    Err(crate::fs::Error::NotFound(path.to_string()))
+                }
+                other => other,
+            };
+            let before = match found {
+                // A directory stands where the file was. The scan that finds
+                // it records what happened to the file; nothing here can.
+                Ok(m) if m.is_dir => return Ok(Offer::Nothing),
+                Ok(m) => m,
+                Err(e) if e.is_not_found() => {
+                    // Gone. If the index still thought it was here, that is
+                    // a deletion nobody has recorded yet, and it is recorded
+                    // now so that it can be said.
+                    self.freshen(path)?;
+                    return Ok(match self.index.get(self.folder, path)? {
+                        Some(m) if m.is_deleted() => {
+                            let version = self.index.version_of(self.folder, path)?;
+                            deletion(&m, version)
+                        }
+                        // Never had it, or the tombstone has aged out.
+                        _ => Offer::Nothing,
+                    });
+                }
+                Err(e) if e.is_simulated_crash() => return Err(e.into()),
+                Err(_) => return Ok(Offer::Nothing),
+            };
+
+            // Routed by the size it has now, not the one the index
+            // remembers: a log indexed at ten kilobytes is not read whole
+            // into memory at ten gigabytes on the strength of that.
+            let read = match route_for(before.len) {
+                Route::Bundled => self
+                    .fs
+                    .read_at(&full, 0, transfer::BUNDLE_MAX as usize + 1)
+                    .map(|content| (ContentHash::of(&content), Payload::Whole(content))),
+                Route::Blocks => sender
+                    .block_map_and_hash(path)
+                    .map(|(blocks, hash)| (hash, Payload::Blocks(blocks))),
+            };
+            let (hash, payload) = match read {
+                Ok(r) => r,
+                // Gone between the stat and the read; the next look says so.
+                Err(e) if e.is_not_found() => continue,
+                Err(e) if e.is_simulated_crash() => return Err(e.into()),
+                // Cannot be read now. Not a deletion, and not a reason to
+                // stop serving everything else.
+                Err(_) => return Ok(Offer::Nothing),
+            };
+            if matches!(&payload, Payload::Whole(c) if c.len() as u64 > transfer::BUNDLE_MAX) {
+                // Outgrew the bundle between the stat and the read.
+                continue;
+            }
+
+            if let Some(device) = self.device {
+                // The same stat on both sides of the read, or these are not
+                // bytes the file ever held all at once.
+                let still = match self.fs.metadata(&full) {
+                    Ok(after) => after == before,
+                    Err(e) if e.is_simulated_crash() => return Err(e.into()),
+                    Err(_) => false,
+                };
+                if !still {
+                    if before.len > REREAD_MAX {
+                        // Too big to read again and again on the chance it
+                        // has stopped moving.
+                        return Ok(Offer::Nothing);
+                    }
+                    continue;
+                }
+                let holds = |m: Option<FileMeta>| {
+                    m.is_some_and(|m| !m.is_deleted() && m.content_hash == hash)
+                };
+                if !holds(row) {
+                    // An edit, a creation or a revival the index has not
+                    // seen. Recorded with the stat taken *before* the read,
+                    // so a write that slipped in after it leaves a row a
+                    // later scan will not trust.
+                    let entry = crate::scanner::ScanEntry {
+                        path: path.to_string(),
+                        size: before.len,
+                        mtime_ns: before.mtime_ns,
+                        file_id: before.file_id,
+                    };
+                    crate::scanner::Scanner::new(self.index, self.folder)
+                        .device(device)
+                        .apply_changes(std::iter::once(entry), &[], |_| Ok(hash))?;
+                    if !holds(self.index.get(self.folder, path)?) {
+                        // The index would not take it: the stat says nothing
+                        // changed, and the stat is what the index believes.
+                        // No history describes these bytes, so they stay.
+                        return Ok(Offer::Nothing);
+                    }
+                }
+            }
+
+            let version = self.index.version_of(self.folder, path)?;
+            return Ok(match payload {
+                Payload::Whole(content) => Offer::Bundled(transfer::BundledFile {
+                    path: path.to_string(),
+                    content: Some(content),
+                    was: None,
+                    version,
+                }),
+                Payload::Blocks(blocks) => Offer::Map(Frame::BlockMap {
+                    path: path.to_string(),
+                    blocks,
+                    hash,
+                    version,
+                }),
+            });
+        }
+        // Written faster than it can be read. The next session tries again.
+        Ok(Offer::Nothing)
     }
 
     /// Decides what to do with each file in a bundle, then applies the writes
@@ -1328,20 +1698,25 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 Some(c) => Claim::Live(ContentHash::of(c)),
                 None => Claim::Deleted,
             };
-            let verdict = self.decide(&file.path, theirs, file.was.as_ref(), &file.version)?;
+            let verdict = self.decide(&file.path, theirs, file.was.as_ref(), &file.version);
             self.need.remove(&file.path);
+            let Some(verdict) = self.or_blocked(&file.path, verdict)? else {
+                continue;
+            };
 
             match verdict {
                 Verdict::Skip => {}
                 Verdict::Keep(merged) => self.index_version(&file.path, &merged)?,
                 Verdict::Take { merged, quarantine } => {
                     if quarantine {
-                        self.quarantine(&file.path)?;
+                        // Not set aside, so not written over either.
+                        let aside = self.quarantine(&file.path);
+                        if self.or_blocked(&file.path, aside)?.is_none() {
+                            continue;
+                        }
                     }
                     match file.content {
                         Some(content) => {
-                            self.stats.files_received += 1;
-                            self.stats.bytes_received += content.len() as u64;
                             declared.push((
                                 file.path.clone(),
                                 Intent {
@@ -1366,7 +1741,14 @@ impl<'a, F: FileSystem> Session<'a, F> {
             .collect();
         self.declare_intents(&pairs)?;
         drop(pairs);
-        self.write_durably(&writes)?;
+        let failed = self.write_durably(&writes)?;
+        for w in &writes {
+            if !failed.contains(&w.name) {
+                self.stats.files_received += 1;
+                self.stats.bytes_received += w.content.len() as u64;
+            }
+        }
+        written_versions.retain(|(p, _)| !failed.contains(p));
         self.record_versions(&written_versions)?;
         if self.local_done {
             // A straggler: asked for after this side's goodbye, when the whole
@@ -1391,11 +1773,28 @@ impl<'a, F: FileSystem> Session<'a, F> {
             self.need.remove(path);
             return Ok(());
         };
+        // Whatever happens below, nothing more is owed for this file.
+        self.need.remove(path);
+        let placed = self.place_large(path, map, incoming);
+        if self.or_blocked(path, placed)?.is_none() {
+            // Not written, so not to be taken for finished by the next scan.
+            // The staged blocks stay, and the next session only has to try
+            // the last step again.
+            self.withdraw_intents(&[path])?;
+        }
+        Ok(())
+    }
+
+    fn place_large(
+        &mut self,
+        path: &str,
+        map: &[transfer::BlockHash],
+        incoming: Incoming,
+    ) -> Result<()> {
         if !self.still_as_decided(path)? {
             // Edited here while the blocks were on their way. Nothing is
             // written; the staged blocks stay for the next session, which
             // decides again with the edit in view.
-            self.need.remove(path);
             return Ok(());
         }
         if incoming.quarantine {
@@ -1421,7 +1820,6 @@ impl<'a, F: FileSystem> Session<'a, F> {
             self.record(&[(path.to_string(), incoming.hash)])?;
             self.index_version(path, &incoming.version)?;
         }
-        self.need.remove(path);
         Ok(())
     }
 
@@ -1431,6 +1829,22 @@ impl<'a, F: FileSystem> Session<'a, F> {
     /// automatically the right answer: this side may hold something newer, or
     /// something concurrent that has to be kept rather than overwritten.
     fn decide(
+        &mut self,
+        path: &str,
+        theirs: Claim,
+        their_was: Option<&ContentHash>,
+        their_version: &VersionVector,
+    ) -> Result<Verdict> {
+        let verdict = self.judge(path, theirs, their_was, their_version)?;
+        // Only once their file is known to be the one that stays: the name it
+        // had before may be exactly what they are still offering.
+        if matches!(verdict, Verdict::Take { .. }) {
+            self.settle_spelling(path, theirs)?;
+        }
+        Ok(verdict)
+    }
+
+    fn judge(
         &mut self,
         path: &str,
         theirs: Claim,
@@ -1686,9 +2100,23 @@ impl<'a, F: FileSystem> Session<'a, F> {
         // deletion was decided about, and it went to the trash in its place.
         // The fuzzer found it by moving a directory mid-session. Left for the
         // next session, which decides again with the new file in view.
+        //
+        // Read afresh: this session has written files since it last looked.
+        self.spellings.borrow_mut().clear();
+        let mut renamed: std::collections::BTreeSet<String> = Default::default();
         let mut current = Vec::with_capacity(deletions.len());
         for (path, version) in deletions {
-            if self.still_as_decided(&path)? {
+            // Only the old spelling of a file that is here under a new one.
+            // The name has gone already; what answers to it is another file.
+            if self.fs.exists(&crate::walk::full_path(&self.root, &path))
+                && self.spelled_otherwise(&path).is_some()
+            {
+                renamed.insert(path.clone());
+                current.push((path, version));
+                continue;
+            }
+            let still = self.still_as_decided(&path);
+            if self.or_blocked(&path, still)? == Some(true) {
                 current.push((path, version));
             }
         }
@@ -1706,9 +2134,9 @@ impl<'a, F: FileSystem> Session<'a, F> {
         // made a batch of fifteen real deletions look like eleven thousand,
         // held it on every sync for good, and showed a person a list of files
         // that were not there. Measured live: 11 132 of 11 147.
-        let (real, moot): (Vec<_>, Vec<_>) = unasked
-            .into_iter()
-            .partition(|(p, _)| self.fs.exists(&crate::walk::full_path(&self.root, p)));
+        let (real, moot): (Vec<_>, Vec<_>) = unasked.into_iter().partition(|(p, _)| {
+            !renamed.contains(p) && self.fs.exists(&crate::walk::full_path(&self.root, p))
+        });
         apply.extend(moot);
 
         if !real.is_empty() {
@@ -1784,17 +2212,33 @@ impl<'a, F: FileSystem> Session<'a, F> {
             // Remembered before it goes: a tombstone that knows the bytes it
             // removed can defend the deletion against a divergent history.
             let full = crate::walk::full_path(&self.root, path);
-            let was = match ing.get(self.folder, path)?.filter(|m| !m.is_deleted()) {
-                Some(m) => m.content_hash,
-                None => self
-                    .hash_on_disk(&full)?
-                    // Not known, and the tombstone says so: all zeros match
-                    // no bytes, and nothing reads them as content.
-                    .unwrap_or(ContentHash::from_stored([0u8; 32])),
+            // Not known, and the tombstone says so: all zeros match no bytes,
+            // and nothing reads them as content.
+            let unknown = ContentHash::from_stored([0u8; 32]);
+            let known = ing.get(self.folder, path)?.filter(|m| !m.is_deleted());
+            let (was, removed) = if renamed.contains(path) {
+                (known.map_or(unknown, |m| m.content_hash), false)
+            } else {
+                let gone = (|| -> Result<(ContentHash, bool)> {
+                    let was = match known {
+                        Some(m) => m.content_hash,
+                        None => self.hash_on_disk(&full)?.unwrap_or(unknown),
+                    };
+                    let removed = trash.put(self.fs, &self.root, path)?;
+                    Applier::flat(self.fs, self.root.clone(), 1)
+                        .delete_batch(std::slice::from_ref(path))?;
+                    Ok((was, removed))
+                })();
+                match self.or_blocked(path, gone)? {
+                    Some(g) => g,
+                    None => {
+                        // Still here, so nothing is recorded as gone — and
+                        // the note that it was about to be is withdrawn.
+                        ing.clear_intents_many(self.folder, &[path.as_str()])?;
+                        continue;
+                    }
+                }
             };
-            let removed = trash.put(self.fs, &self.root, path)?;
-            let applier = Applier::flat(self.fs, self.root.clone(), 1);
-            applier.delete_batch(std::slice::from_ref(path))?;
             // Durable removal first, tombstone second — the same ordering as
             // every other write here, and for the same reason.
             ing.tombstone(self.folder, path, now, generation, was, version)?;
@@ -1812,6 +2256,9 @@ impl<'a, F: FileSystem> Session<'a, F> {
                 }
             }
         }
+        // A folder that went away part-way answered "already gone" for the
+        // rest of them, and those files are still in it.
+        self.folder_here()?;
         ing.commit()?;
         Ok(())
     }
@@ -1876,6 +2323,7 @@ impl<'a, F: FileSystem> Session<'a, F> {
         match (row, stat) {
             (None, None) => Ok(()),
             (Some(_), None) => {
+                self.folder_here()?;
                 scanner.apply_changes(std::iter::empty(), &[path.to_string()], |_| {
                     Err(std::io::ErrorKind::NotFound.into())
                 })?;
@@ -1883,6 +2331,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
             }
             (row, Some(st)) => {
                 if row.is_some_and(|m| m.looks_unchanged(st.len, st.mtime_ns, st.file_id)) {
+                    return Ok(());
+                }
+                if row.is_none() && self.spelled_otherwise(path).is_some() {
+                    // Another file, answering to this name because the disk
+                    // ignores case. Recording it here would bring back the
+                    // name it was renamed from.
                     return Ok(());
                 }
                 let Some(hash) = self.hash_on_disk(&full)? else {
@@ -1988,20 +2442,42 @@ impl<'a, F: FileSystem> Session<'a, F> {
         Ok(())
     }
 
-    /// Durable first, recorded second — the ordering Phase 0 cut the power to
-    /// check and the applier exists to enforce.
-    fn write_durably(&self, specs: &[FileSpec]) -> Result<()> {
-        if specs.is_empty() {
+    /// Forgets intents for writes that did not happen.
+    fn withdraw_intents(&self, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
             return Ok(());
         }
+        let mut ing = self.index.ingest()?;
+        ing.clear_intents_many(self.folder, paths)?;
+        ing.commit()?;
+        Ok(())
+    }
+
+    /// Durable first, recorded second — the ordering Phase 0 cut the power to
+    /// check and the applier exists to enforce.
+    ///
+    /// Returns the names that could not be written, each noted as blocked.
+    fn write_durably(&mut self, specs: &[FileSpec]) -> Result<std::collections::BTreeSet<String>> {
+        let mut failed = std::collections::BTreeSet::new();
+        if specs.is_empty() {
+            return Ok(failed);
+        }
         let applier = Applier::flat(self.fs, self.root.clone(), specs.len().max(1));
-        applier.write_batch(specs)?;
+        for (i, e) in applier.write_each(specs)? {
+            let name = &specs[i].name;
+            self.or_blocked::<()>(name, Err(e.into()))?;
+            failed.insert(name.clone());
+        }
+        let names: Vec<&str> = failed.iter().map(String::as_str).collect();
+        self.withdraw_intents(&names)?;
 
         let entries: Vec<(String, ContentHash)> = specs
             .iter()
+            .filter(|s| !failed.contains(&s.name))
             .map(|s| (s.name.clone(), ContentHash::of(&s.content)))
             .collect();
-        self.record(&entries)
+        self.record(&entries)?;
+        Ok(failed)
     }
 
     /// Records what landed, stat-ed from the file that was actually written.
@@ -2043,6 +2519,12 @@ impl<'a, F: FileSystem> Session<'a, F> {
             .metadata(&crate::walk::full_path(&self.root, path))
             .map(|m| m.len)
             .unwrap_or(0)
+    }
+
+    /// The answer to a frame about a file that turned out to be blocked.
+    fn finish_blocked(&mut self) -> Result<Vec<Frame>> {
+        let out = self.finish_if_idle()?;
+        Ok(self.out(out))
     }
 
     fn finish_if_idle(&mut self) -> Result<Vec<Frame>> {

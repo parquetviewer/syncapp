@@ -21,8 +21,17 @@
 //! matters and whatever the old one completed is already durable. Stray frames
 //! from the replaced conversation arrive as duplicates, which the protocol
 //! already survives.
+//!
+//! # One conversation at a time, by name
+//!
+//! Every conversation a hub opens gets a name — [`Talk`] — and every frame of
+//! it carries that name both ways. The hub holds one session per peer, so a
+//! frame is let into it only if it belongs to the conversation that session
+//! is having; one that opens another is decided on, and anything else is a
+//! leftover and is dropped. See [`Hub::pump`] for the rules, and for what
+//! happens when both machines open one at the same instant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,7 +40,19 @@ use crate::index::{FolderId, Index};
 use crate::net::{PeerId, Transport};
 use crate::safety::{DeletionGuard, DeletionSet};
 use crate::session::{CONFLICT_SAMPLE, ConflictNote, Error, Result, Session, SessionStats};
-use crate::wire::Frame;
+use crate::wire::{Frame, Talk};
+
+/// How many of a peer's finished conversations are remembered by name, so
+/// that a frame of one arriving late is not taken for the start of a new one.
+const REMEMBERED_TALKS: usize = 16;
+
+/// What this side opened a conversation to do: enough to open it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Opener {
+    Sync(String),
+    Audit(String),
+    Locate(String),
+}
 
 /// What the hub has seen across every session it has run.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -43,6 +64,10 @@ pub struct HubStats {
     /// of these; the count is here so they are visible rather than absorbed.
     pub sessions_failed: u64,
     pub frames_routed: u64,
+    /// Frames that belonged to no conversation in progress and opened none:
+    /// leftovers of one that was replaced, and the opening frames of one that
+    /// has to wait its turn. See [`Hub::admit`].
+    pub frames_dropped: u64,
     /// Aggregated from every finished or replaced session.
     pub totals: SessionStats,
 }
@@ -119,6 +144,17 @@ pub fn accumulate(into: &mut SessionStats, s: &SessionStats) {
         }
     }
     into.refused_incoming += s.refused_incoming;
+    into.declined += s.declined;
+    // What the peer did not send in the *latest* sync, not a running total:
+    // a file that was busy an hour ago and arrived since is not still
+    // missing. A session that asked for nothing says nothing either way.
+    if s.wanted > 0 {
+        into.unsent = s.unsent;
+        into.unsent_paths = s.unsent_paths.clone();
+        // And what this side could not put in place, for the same reason.
+        into.blocked = s.blocked;
+        into.blocked_paths = s.blocked_paths.clone();
+    }
     // Not summed but carried: it is the peer's folder size, the same answer
     // every session gets, so adding them would multiply it by the session count.
     if s.peer_files > 0 {
@@ -200,6 +236,22 @@ pub struct Hub<'a, F: FileSystem> {
     /// within one session the held paths only grow, so a new count is a new
     /// batch and the same count is the same one.
     reported: HashMap<PeerId, String>,
+    /// The conversation each session is having. Absent for a session with a
+    /// peer that names none — one driven by hand, with no hub behind it.
+    talks: HashMap<PeerId, Talk>,
+    /// What this side opened, for each session it opened itself.
+    opened: HashMap<PeerId, Opener>,
+    /// A conversation this side opened and then gave way on, because the peer
+    /// opened one at the same instant and goes first. Opened again as soon as
+    /// the peer's is over.
+    waiting: HashMap<PeerId, Opener>,
+    /// The peer's conversations that are over, most recent last.
+    over: HashMap<PeerId, VecDeque<Talk>>,
+    /// The number the next conversation opened here is given.
+    next_talk: u64,
+    /// Sessions that ended in an error, and which. See
+    /// [`Hub::drain_failures`].
+    failures: Vec<(PeerId, Error)>,
     stats: HubStats,
 }
 
@@ -220,6 +272,15 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             last_conflicts: HashMap::new(),
             held: Vec::new(),
             reported: HashMap::new(),
+            talks: HashMap::new(),
+            opened: HashMap::new(),
+            waiting: HashMap::new(),
+            over: HashMap::new(),
+            // Not from zero: a daemon that restarts must not reuse a number
+            // the peer still holds a session under, or its first frames would
+            // be let into that session as more of the old conversation.
+            next_talk: crate::index::now_ns() as u64 | 1,
+            failures: Vec::new(),
             stats: HubStats::default(),
         }
     }
@@ -319,12 +380,32 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         peer: PeerId,
         prefix: &str,
     ) -> Result<()> {
+        self.open(net, peer, Opener::Sync(prefix.to_string()))
+    }
+
+    /// Opens a conversation with `peer` under a new name, in place of
+    /// whatever session there was.
+    fn open<T: Transport>(&mut self, net: &T, peer: PeerId, what: Opener) -> Result<()> {
+        // Asked for outright, so whatever was put off for this peer is
+        // overtaken by it.
+        self.waiting.remove(&peer);
         self.retire(&peer);
         let mut session = self.fresh_session_for(&peer);
-        let frames = session.start_in(prefix)?;
+        let frames = match &what {
+            Opener::Sync(prefix) => session.start_in(prefix)?,
+            Opener::Audit(prefix) => session.start_audit_in(prefix)?,
+            Opener::Locate(prefix) => session.start_locate_in(prefix)?,
+        };
+        let talk = Talk {
+            id: self.next_talk,
+            ours: true,
+        };
+        self.next_talk = self.next_talk.wrapping_add(1);
         self.sessions.insert(peer, session);
+        self.talks.insert(peer, talk);
+        self.opened.insert(peer, what);
         self.stats.sessions_started += 1;
-        send_all(net, &peer, frames)
+        send_all(net, &peer, Some(talk), frames)
     }
 
     /// Asks a peer whether the two folders actually hold the same files.
@@ -344,12 +425,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         peer: PeerId,
         prefix: &str,
     ) -> Result<()> {
-        self.retire(&peer);
-        let mut session = self.fresh_session_for(&peer);
-        let frames = session.start_audit_in(prefix)?;
-        self.sessions.insert(peer, session);
-        self.stats.sessions_started += 1;
-        send_all(net, &peer, frames)
+        self.open(net, peer, Opener::Audit(prefix.to_string()))
     }
 
     /// Asks a peer where the two folders differ, one level under `prefix`.
@@ -360,12 +436,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         peer: PeerId,
         prefix: &str,
     ) -> Result<()> {
-        self.retire(&peer);
-        let mut session = self.fresh_session_for(&peer);
-        let frames = session.start_locate_in(prefix)?;
-        self.sessions.insert(peer, session);
-        self.stats.sessions_started += 1;
-        send_all(net, &peer, frames)
+        self.open(net, peer, Opener::Locate(prefix.to_string()))
     }
 
     /// Routes everything waiting on the transport and answers it. Returns how
@@ -373,61 +444,44 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     ///
     /// Non-blocking, and it never advances a simulated clock, for the same
     /// reason `session::poll` does not: the caller decides when time passes.
+    ///
+    /// # Which session a frame reaches
+    ///
+    /// One session per peer, and one conversation per session. A frame named
+    /// for the conversation that session is having goes to it. Any other is
+    /// decided by [`Hub::admit`]: it either opens a conversation that replaces
+    /// the session, or it is dropped — never handed to a session that is
+    /// talking about something else. Handing it over anyway is what used to
+    /// happen, there being no names, and it is what the long comment below
+    /// and half the history of this file were written around.
     pub fn pump<T: Transport>(&mut self, net: &T) -> Result<usize> {
+        let me = net.local_id();
         let mut handled = 0usize;
         while let Some((from, msg)) = net.try_recv()? {
             handled += 1;
             self.stats.frames_routed += 1;
 
-            let frame = match Frame::try_from(&msg) {
-                Ok(f) => {
+            let (talk, frame) = match crate::wire::decode_in(&msg.payload) {
+                Ok((talk, f)) => {
                     trace(&from, "<-", f.kind());
-                    f
+                    (talk, f)
                 }
                 Err(e) => {
                     // Unreadable. Tell the sender why rather than leaving it to
                     // time out, and drop whatever conversation this was.
                     let _ = net.send(&from, Frame::Error(e.to_string()).into());
-                    self.fail(&from);
+                    self.fail(&from, e.into());
                     continue;
                 }
             };
 
-            // Retired only when the session it lands on has *finished*, and on
-            // either frame that can open a conversation — not on the Hello
-            // alone.
-            //
+            // The frames a conversation can begin with. Not the Hello alone:
             // QUIC delivers each message on its own unidirectional stream, so
             // the Hello and the opening Recon that `start` sends together
-            // arrive in either order, and the peer has no say in which. Only
-            // retiring on the Hello handled one of those orders. In the other,
-            // the opening Recon landed on the finished session first — which
-            // answered it out of a reconciler that had nothing left to say —
-            // and the Hello behind it then retired that session, so the fresh
-            // one replacing it had already missed the only Recon it was going
-            // to get. It sat waiting to reconcile, never fetched, never said
-            // Done. Measured live on a Windows/macOS pair as a stall every 120
-            // seconds with the two folders already in agreement.
-            //
-            // A Recon reaching a *finished* session can only be opening a new
-            // conversation: that session has both said and heard "nothing
-            // more", so its reconciler is settled and there is nothing a Recon
-            // could add to it. Should a stale one arrive reordered behind the
-            // Done, the cost is one redundant reconciliation between two
-            // agreeing folders — a round trip, not a deadlock.
-            //
-            // Two conversations at once are still prevented where they start,
-            // by the daemon's dialer election, rather than patched here.
-            //
-            // A check that is *asked* opens a conversation too — a short one,
-            // but with the same goodbye at the end. Left off this list, it
-            // landed on the finished session of the sync it was following,
-            // which had already said Done and would not say it twice: the
-            // answer went back without a goodbye and the asking side waited
-            // for one. Measured live as every button press ending in "сессия
-            // зависла" two minutes later, folders in agreement throughout.
-            // The *answer* is not on the list: it belongs to the conversation
-            // that asked.
+            // arrive in either order, and the peer has no say in which. And a
+            // check or a search that is *asked* opens a conversation too — a
+            // short one, but with the same goodbye at the end. The *answer*
+            // is not on the list: it belongs to the conversation that asked.
             let opens_conversation = matches!(
                 frame,
                 Frame::Hello { .. }
@@ -435,8 +489,48 @@ impl<'a, F: FileSystem> Hub<'a, F> {
                     | Frame::Audit { answer: false, .. }
                     | Frame::Locate { answer: false, .. }
             );
-            if opens_conversation && self.sessions.get(&from).is_some_and(|s| s.is_done()) {
-                self.retire(&from);
+            match talk {
+                // The conversation in progress.
+                Some(t) if self.talks.get(&from) == Some(&t) => {}
+                Some(t) => {
+                    if !self.admit(me, &from, t, opens_conversation) {
+                        trace(&from, "xx", frame.kind());
+                        self.stats.frames_dropped += 1;
+                        continue;
+                    }
+                }
+                // A peer that names no conversation: a session driven by
+                // hand, with no hub behind it. Routed as everything was
+                // before there were names.
+                //
+                // Retired only when the session it lands on has *finished*,
+                // and on any frame that can open a conversation. Retiring on
+                // the Hello alone handled one of the two orders it and the
+                // opening Recon arrive in. In the other, the Recon landed on
+                // the finished session first — which answered it out of a
+                // reconciler that had nothing left to say — and the Hello
+                // behind it then retired that session, so the fresh one
+                // replacing it had already missed the only Recon it was going
+                // to get. It sat waiting to reconcile, never fetched, never
+                // said Done. Measured live on a Windows/macOS pair as a stall
+                // every 120 seconds with the two folders already in
+                // agreement.
+                //
+                // A Recon reaching a *finished* session can only be opening a
+                // new conversation: that session has both said and heard
+                // "nothing more", so its reconciler is settled and there is
+                // nothing a Recon could add to it. And a check left off the
+                // list landed on the finished session of the sync it was
+                // following, which had already said Done and would not say it
+                // twice: the answer went back without a goodbye and the
+                // asking side waited for one. Measured live as every button
+                // press ending in "сессия зависла" two minutes later, folders
+                // in agreement throughout.
+                None => {
+                    if opens_conversation && self.sessions.get(&from).is_some_and(|s| s.is_done()) {
+                        self.retire(&from);
+                    }
+                }
             }
 
             // A frame from a peer with no session is a peer dialling in.
@@ -445,12 +539,14 @@ impl<'a, F: FileSystem> Hub<'a, F> {
                 self.sessions.insert(from, session);
                 self.stats.sessions_started += 1;
             }
+            // Answered in the conversation it came in.
+            let talk = self.talks.get(&from).copied();
             let session = self.sessions.get_mut(&from).expect("just inserted");
 
             let was_error = matches!(frame, Frame::Error(_));
             match session.handle(frame) {
                 Ok(out) => {
-                    send_all(net, &from, out)?;
+                    send_all(net, &from, talk, out)?;
                     if session.is_done() {
                         // Finished, and *kept*: a done session still serves a
                         // peer that finishes later, and its stats are read
@@ -463,18 +559,92 @@ impl<'a, F: FileSystem> Hub<'a, F> {
                     // One peer's bad conversation must not take the mesh down.
                     // Answering an error frame with an error frame is noise.
                     if !was_error {
-                        let _ = net.send(&from, Frame::Error(e.to_string()).into());
+                        let _ = net.send(&from, message(talk, &Frame::Error(e.to_string())));
                     }
-                    self.fail(&from);
+                    self.fail(&from, e);
                 }
+            }
+        }
+
+        // A conversation this side gave way on is opened again once the one
+        // it gave way to is over — here rather than by the caller, so that
+        // the hub is never seen idle in between and taken to have finished.
+        let mut ready: Vec<PeerId> = self
+            .waiting
+            .keys()
+            .filter(|p| self.sessions.get(*p).is_none_or(|s| s.is_done()))
+            .copied()
+            .collect();
+        ready.sort();
+        for peer in ready {
+            if let Some(what) = self.waiting.remove(&peer) {
+                self.open(net, peer, what)?;
             }
         }
         Ok(handled)
     }
 
-    /// True when no session has anything outstanding.
+    /// Decides on a frame from a conversation other than the one the session
+    /// with `from` is having. True when a fresh session now stands in its
+    /// place, ready for the frame; false when the frame is to be dropped.
+    ///
+    /// **A leftover is dropped.** A frame of a conversation this side opened
+    /// and has since replaced or given up on is an answer nobody is waiting
+    /// for. So is one of a conversation of the peer's that is already over
+    /// here, and one that arrives from the middle of a conversation this side
+    /// never saw begin. None of them may start a session: a session started
+    /// by a leftover has nothing to say and nobody to hear from, and sat
+    /// "active" in front of every real one until the stall detector removed
+    /// it.
+    ///
+    /// **A new conversation from the peer replaces the session** when that
+    /// session is finished, when it was having an earlier conversation of the
+    /// peer's — the peer has moved on, and knows best — and when it has
+    /// itself said all it had to say and was only waiting for the goodbye:
+    /// the peer opens nothing new until it is done with the old, and its
+    /// goodbye is merely still on the way, each message being its own stream.
+    ///
+    /// **Two opened at the same instant go one after the other**, and both
+    /// machines know the order without asking: the one with the smaller id
+    /// goes first. That one drops the other's opening frames. The other
+    /// retires the session it had just opened, answers instead, and opens its
+    /// own again when the first is over — see `waiting`. This is not a rare
+    /// race. A panel sync is followed by a check the moment its session
+    /// finishes, and a sync the other machine was holding back behind that
+    /// very session is released by the same goodbye; with the button pressed
+    /// on both machines within a few seconds, the two crossed every time, and
+    /// one machine then sat in "жду ответа" for two minutes.
+    fn admit(&mut self, me: PeerId, from: &PeerId, talk: Talk, opens: bool) -> bool {
+        if talk.ours || !opens {
+            return false;
+        }
+        if self.over.get(from).is_some_and(|v| v.contains(&talk)) {
+            return false;
+        }
+        if let Some(session) = self.sessions.get(from)
+            && !session.is_done()
+            && !session.is_satisfied()
+            && self.talks.get(from).is_some_and(|t| t.ours)
+        {
+            if me < *from {
+                return false;
+            }
+            if let Some(what) = self.opened.get(from).cloned() {
+                self.waiting.insert(*from, what);
+            }
+        }
+        self.retire(from);
+        let session = self.fresh_session_for(from);
+        self.sessions.insert(*from, session);
+        self.talks.insert(*from, talk);
+        self.stats.sessions_started += 1;
+        true
+    }
+
+    /// True when no session has anything outstanding, and no conversation is
+    /// waiting its turn behind one.
     pub fn idle(&self) -> bool {
-        self.sessions.values().all(|s| s.is_done())
+        self.waiting.is_empty() && self.sessions.values().all(|s| s.is_done())
     }
 
     /// Peers with a session that has run out of things to do.
@@ -482,7 +652,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         let mut v: Vec<PeerId> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.is_done())
+            .filter(|(p, s)| s.is_done() && !self.waiting.contains_key(*p))
             .map(|(p, _)| *p)
             .collect();
         v.sort();
@@ -513,6 +683,9 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     /// session completed is already durable; the replacement re-derives the
     /// rest.
     pub fn abandon(&mut self, peer: &PeerId) {
+        // And on whatever was waiting behind it: the caller is the one that
+        // decides what to try next.
+        self.waiting.remove(peer);
         self.retire(peer);
     }
 
@@ -524,7 +697,7 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     /// downloading, every poll, forever. That was measured on a live pair as
     /// a sync crawling at ~10 files a second while both ends re-reconciled.
     pub fn is_active(&self, peer: &PeerId) -> bool {
-        self.sessions.get(peer).is_some_and(|s| !s.is_done())
+        self.waiting.contains_key(peer) || self.sessions.get(peer).is_some_and(|s| !s.is_done())
     }
 
     /// Everything, sessions in flight included.
@@ -534,6 +707,14 @@ impl<'a, F: FileSystem> Hub<'a, F> {
             accumulate(&mut out.totals, &s.stats());
         }
         out
+    }
+
+    /// Sessions that ended in an error since this was last asked, and why.
+    ///
+    /// A failed session leaves the hub as idle as a finished one, so without
+    /// this a sync that was refused looked like a sync that had been done.
+    pub fn drain_failures(&mut self) -> Vec<(PeerId, Error)> {
+        std::mem::take(&mut self.failures)
     }
 
     /// Deletion batches refused by the guard, with the reasons. Draining is
@@ -598,6 +779,19 @@ impl<'a, F: FileSystem> Hub<'a, F> {
     /// Folds a session's stats into the totals and forgets it.
     fn retire(&mut self, peer: &PeerId) {
         self.spend_approval(peer);
+        self.opened.remove(peer);
+        if let Some(talk) = self.talks.remove(peer)
+            && !talk.ours
+        {
+            // Remembered, so that what is still on its way from it is known
+            // for a leftover. Only the peer's: a leftover of one of ours is
+            // recognised by being ours.
+            let over = self.over.entry(*peer).or_default();
+            over.push_back(talk);
+            if over.len() > REMEMBERED_TALKS {
+                over.pop_front();
+            }
+        }
         let already = self.reported.remove(peer);
         if let Some(old) = self.sessions.remove(peer) {
             let mut stats = old.stats();
@@ -629,18 +823,32 @@ impl<'a, F: FileSystem> Hub<'a, F> {
         }
     }
 
-    fn fail(&mut self, peer: &PeerId) {
+    fn fail(&mut self, peer: &PeerId, why: Error) {
         self.retire(peer);
         self.stats.sessions_failed += 1;
+        self.failures.push((*peer, why));
     }
 }
 
-fn send_all<T: Transport>(net: &T, peer: &PeerId, frames: Vec<Frame>) -> Result<()> {
+fn send_all<T: Transport>(
+    net: &T,
+    peer: &PeerId,
+    talk: Option<Talk>,
+    frames: Vec<Frame>,
+) -> Result<()> {
     for frame in frames {
         trace(peer, "->", frame.kind());
-        net.send(peer, frame.into()).map_err(Error::Net)?;
+        net.send(peer, message(talk, &frame)).map_err(Error::Net)?;
     }
     Ok(())
+}
+
+/// A frame as the bytes that travel, named for its conversation.
+///
+/// Panics only if the frame cannot be encoded, which for these types means a
+/// bug rather than a runtime condition.
+fn message(talk: Option<Talk>, frame: &Frame) -> crate::net::Message {
+    crate::net::Message::new(crate::wire::encode_in(talk, frame).expect("frame encoding"))
 }
 
 /// Frame-level tracing to stderr, on when `SYNCAPP_TRACE` is set.

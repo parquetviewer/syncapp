@@ -240,11 +240,14 @@ impl Trash {
     /// desired state has been reached by other means.
     pub fn put<F: FileSystem>(&self, fs: &F, folder_root: &Path, rel: &str) -> Result<bool> {
         let source = join(folder_root, rel);
-        if !fs.exists(&source) {
-            return Ok(false);
+        match fs.metadata(&source) {
+            Ok(m) if !m.is_dir => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(e),
         }
 
-        fs.create_dir_all(&self.root)?;
+        crate::fs::create_dirs_in(fs, folder_root, &self.root)?;
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -262,16 +265,32 @@ impl Trash {
             n += 1;
         }
 
-        // A chunk at a time, and durable before the original goes: a trash
-        // entry that is not durable is a trash entry that will not be there
-        // after the crash that made you want it.
-        if !crate::fs::copy_durably(fs, &source, &target)? {
-            return Ok(false);
-        }
-
-        match fs.remove(&source) {
-            Ok(()) => {}
+        // Moved, when the disk can: one step that either happened or did not,
+        // costing nothing however big the file is. It was a copy and then a
+        // removal, and a file some program holds open can be copied and not
+        // removed — so every sync left one more copy of it in the trash.
+        match fs.rename(&source, &target) {
+            Ok(()) => fs.sync_dir(&self.root)?,
             Err(e) if e.is_not_found() => return Ok(false),
+            Err(crate::fs::Error::Io(e)) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                // Another volume under the folder. A chunk at a time, and
+                // durable before the original goes: a trash entry that is not
+                // durable is one that will not be there after the crash that
+                // made you want it.
+                if !crate::fs::copy_durably(fs, &source, &target)? {
+                    return Ok(false);
+                }
+                match fs.remove(&source) {
+                    Ok(()) => {}
+                    Err(e) if e.is_simulated_crash() => return Err(e),
+                    Err(e) => {
+                        // Still where it was, or gone by other means. Either
+                        // way this copy records a deletion that did not happen.
+                        let _ = fs.remove(&target);
+                        return if e.is_not_found() { Ok(false) } else { Err(e) };
+                    }
+                }
+            }
             Err(e) => return Err(e),
         }
         if let Some(parent) = source.parent() {
@@ -320,17 +339,21 @@ impl Trash {
         // (stamp, size, path), oldest first.
         let mut kept: Vec<(u128, u64, PathBuf)> = Vec::new();
         for p in entries {
-            let Ok(meta) = fs.metadata(&p) else { continue };
-            if meta.is_dir {
-                continue;
-            }
+            // A link moved here whole may lead nowhere now. It still ages out.
+            let len = match fs.metadata(&p) {
+                Ok(m) if m.is_dir => continue,
+                Ok(m) => m.len,
+                Err(_) => 0,
+            };
             let stamp = stamp_of(&p).unwrap_or(now_ms);
             if stamp < cutoff {
-                fs.remove(&p)?;
-                st.expired += 1;
-                st.bytes_freed += meta.len;
+                // One that will not go is no reason to keep all the others.
+                if fs.remove(&p).is_ok() {
+                    st.expired += 1;
+                    st.bytes_freed += len;
+                }
             } else {
-                kept.push((stamp, meta.len, p));
+                kept.push((stamp, len, p));
             }
         }
 
@@ -340,7 +363,9 @@ impl Trash {
             if total <= self.max_bytes {
                 break;
             }
-            fs.remove(path)?;
+            if fs.remove(path).is_err() {
+                continue;
+            }
             st.over_cap += 1;
             st.bytes_freed += size;
             total = total.saturating_sub(*size);

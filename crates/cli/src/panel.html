@@ -362,6 +362,18 @@ function render(s) {
           панели: кнопка под красным баннером.${p.held_by_peer.named < p.held_by_peer.deletions
             ? ` Она назвала ${num(p.held_by_peer.named)} из них — равномерную выборку.` : ''}</div>
           ${heldSummary(p.held_by_peer.report, 'there', p.id)}` : ''}
+      ${p.unsent > 0 ? `<div class="note">вторая машина не прислала <b>${num(p.unsent)}</b>
+          ${p.unsent === 1 ? 'файл' : 'файлов'}: они менялись, пока она их читала, или заняты другой
+          программой. Остальное синхронизировано; эти придут в следующий раз. Если одни и те же
+          каждый раз — в них постоянно пишет программа, и им место в <code>.syncignore</code>.
+          ${(p.unsent_files || []).slice(0, 8).map(f => `<div><code>${esc(f)}</code></div>`).join('')}${
+            p.unsent > 8 ? `<div>…и ещё ${num(p.unsent - 8)}</div>` : ''}</div>` : ''}
+      ${p.blocked > 0 ? `<div class="note">здесь не удалось заменить или удалить <b>${num(p.blocked)}</b>
+          ${p.blocked === 1 ? 'файл' : 'файлов'}: скорее всего, они открыты в программе на этой машине.
+          Они остались как были, остальное синхронизировано. Закрой программу — следующая
+          синхронизация их обновит.
+          ${(p.blocked_files || []).slice(0, 8).map(f => `<div><code>${esc(f)}</code></div>`).join('')}${
+            p.blocked > 8 ? `<div>…и ещё ${num(p.blocked - 8)}</div>` : ''}</div>` : ''}
       ${p.deletions_allowed ? `<div class="note ok">разрешено до <b>${num(p.deletions_allowed)}</b> удалений
           от этого устройства — применится при следующей синхронизации</div>` : ''}
       ${showBar ? `<div class="bar"><div style="width:${pctBytes || pct}%"></div></div>` : ''}

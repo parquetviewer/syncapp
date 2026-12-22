@@ -50,7 +50,26 @@ impl Error {
     pub fn is_not_found(&self) -> bool {
         match self {
             Error::NotFound(_) => true,
-            Error::Io(e) => e.kind() == std::io::ErrorKind::NotFound,
+            // A path running through what is now a file is as absent as any.
+            Error::Io(e) => crate::walk::is_absent(e),
+            _ => false,
+        }
+    }
+
+    /// Whether this says something about the machine rather than about one
+    /// file: a full or read-only disk, a simulated crash. Everything else — a
+    /// file held open by a program, a name this disk does not allow, a
+    /// read-only attribute — is that file's own trouble, and no reason to give
+    /// up on the ones after it.
+    pub fn is_everyones(&self) -> bool {
+        match self {
+            Error::SimulatedCrash(_) => true,
+            Error::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull
+                    | std::io::ErrorKind::QuotaExceeded
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+            ),
             _ => false,
         }
     }
@@ -137,6 +156,29 @@ pub fn copy_durably<F: FileSystem>(fs: &F, from: &Path, to: &Path) -> Result<boo
     Ok(true)
 }
 
+/// Creates `dir` and whatever is missing between it and `root` — never `root`.
+///
+/// A synced folder that is not there was moved, or its drive was unplugged.
+/// Creating it anew for the sake of one arriving file leaves a folder with
+/// one file in it, which the next scan reads as every other file deleted.
+///
+/// One directory at a time, so that there is no moment between finding the
+/// folder there and creating something in it: without it the first step fails.
+pub fn create_dirs_in<F: FileSystem>(fs: &F, root: &Path, dir: &Path) -> Result<()> {
+    if fs.metadata(dir).is_ok_and(|m| m.is_dir) {
+        return Ok(());
+    }
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| Error::NotFound(dir.display().to_string()))?;
+    let mut at = root.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        fs.create_dir(&at)?;
+    }
+    Ok(())
+}
+
 /// Every filesystem operation the engine is allowed to perform.
 ///
 /// The set is deliberately small. Anything not here cannot be crash-tested, so
@@ -168,6 +210,9 @@ pub trait FileSystem: Send + Sync {
 
     fn remove(&self, path: &Path) -> Result<()>;
     fn create_dir_all(&self, path: &Path) -> Result<()>;
+    /// Creates one directory in a parent that has to be there already. One
+    /// that exists is fine.
+    fn create_dir(&self, path: &Path) -> Result<()>;
     fn read(&self, path: &Path) -> Result<Vec<u8>>;
 
     /// Reads at most `len` bytes starting at `offset`. A short result means the

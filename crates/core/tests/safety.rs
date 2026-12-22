@@ -228,6 +228,53 @@ fn the_sweep_enforces_the_size_cap_oldest_first() {
     );
 }
 
+/// Git marks its objects read-only, and a file moved to the trash keeps the
+/// mark. It goes in, and it comes out again when its time is up.
+#[test]
+fn a_read_only_file_is_trashed_and_swept_like_any_other() {
+    let (dir, fs) = scratch();
+    let root = dir.path().join("folder");
+    let trash = Trash::new(&root).with_limits(Duration::ZERO, u64::MAX);
+    for n in ["a.obj", "b.txt"] {
+        write(&fs, &root.join(n), b"bytes");
+    }
+    let mut perm = std::fs::metadata(root.join("a.obj")).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(root.join("a.obj"), perm).unwrap();
+
+    assert!(trash.put(&fs, &root, "a.obj").unwrap());
+    assert!(trash.put(&fs, &root, "b.txt").unwrap());
+    assert!(!root.join("a.obj").exists());
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(trash.sweep(&fs).unwrap().expired, 2);
+    assert_eq!(trash.stats(&fs).unwrap().entries, 0);
+}
+
+/// Moved, not copied: the date on it is the one it had, and a directory of the
+/// name is not a file to be thrown away.
+#[test]
+fn trashing_moves_the_file_itself() {
+    let (dir, fs) = scratch();
+    let root = dir.path().join("folder");
+    let trash = Trash::new(&root);
+    write(&fs, &root.join("f"), b"x");
+    let then = std::time::SystemTime::now() - Duration::from_secs(86_400 * 400);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("f"))
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    assert!(trash.put(&fs, &root, "f").unwrap());
+    let kept = fs.read_dir(trash.dir()).unwrap();
+    let age = std::fs::metadata(&kept[0]).unwrap().modified().unwrap();
+    assert!(age.elapsed().unwrap() > Duration::from_secs(86_400 * 399));
+
+    std::fs::create_dir(root.join("d")).unwrap();
+    assert!(!trash.put(&fs, &root, "d").unwrap());
+    assert!(root.join("d").is_dir());
+}
+
 #[test]
 fn sweeping_an_untouched_trash_is_harmless() {
     let (dir, fs) = scratch();

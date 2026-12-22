@@ -6,6 +6,9 @@
 //! and when Phase 2 replaces "read from the source folder" with "read from a
 //! peer", nothing underneath changes.
 
+// The panel's status object has more fields than `json!` nests by default.
+#![recursion_limit = "256"]
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,7 +25,6 @@ mod ping;
 use syncapp_core::scanner::{ScanStats, Scanner};
 use syncapp_core::sync::{Executor, Op, PlanStats, plan};
 use syncapp_core::util::{human_bytes, human_count};
-use syncapp_core::walk;
 
 /// The source and destination live in one index database as two folders, so
 /// content addressing can see across both: a file that merely moved is found by
@@ -109,10 +111,12 @@ fn open_index(dir: &Path) -> Result<Index> {
 }
 
 fn scan_folder(index: &Index, folder: FolderId, root: &Path) -> Result<ScanStats> {
-    let rules = syncapp_core::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new);
+    let rules = syncapp_core::ignore_rules::IgnoreRules::try_load(root)
+        .with_context(|| format!("reading .syncignore in {}", root.display()))?
+        .map(std::sync::Arc::new);
     Scanner::new(index, folder)
-        .rules(rules.clone())
-        .scan(walk::walk_with(root, 0, rules), |e| walk::hash_file(root, e))
+        .rules(rules)
+        .scan_folder(root)
         .map_err(|e| anyhow::anyhow!("scanning {}: {e}", root.display()))
 }
 

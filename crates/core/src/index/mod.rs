@@ -228,6 +228,10 @@ pub enum Error {
     Db(String),
     #[error("index: corrupt record: {0}")]
     Corrupt(&'static str),
+    /// The folder, or its `.syncignore`, cannot be read right now. Nothing was
+    /// concluded and nothing was recorded; ask again when it can.
+    #[error("the folder cannot be read right now: {0}")]
+    Unreachable(String),
 }
 
 macro_rules! db_err {
@@ -520,6 +524,15 @@ pub fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+/// See [`Index::totals`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub files: u64,
+    /// Of the live files.
+    pub bytes: u64,
+    pub tombstones: u64,
+}
+
 pub struct Index {
     db: Database,
 }
@@ -623,7 +636,6 @@ impl Index {
         Ok(out)
     }
 
-    /// Every path in a folder under `prefix`, in order.
     /// Removes every entry under `prefix` outright, tombstones included.
     ///
     /// For rows that should never have been there — not for deleting files. A
@@ -660,12 +672,15 @@ impl Index {
     where
         F: Fn(&str) -> bool,
     {
-        let doomed: Vec<String> = self
-            .scan_prefix(folder, "")?
-            .into_iter()
-            .filter(|(p, _)| matches(p))
-            .map(|(p, _)| p)
-            .collect();
+        // Streamed: every row of the folder held at once, to find the handful
+        // that match, was over a hundred megabytes on every scan.
+        let mut doomed: Vec<String> = Vec::new();
+        self.for_each(folder, |p, _| {
+            if matches(p) {
+                doomed.push(p.to_string());
+            }
+            Ok(())
+        })?;
         if doomed.is_empty() {
             return Ok(0);
         }
@@ -677,6 +692,7 @@ impl Index {
         Ok(doomed.len() as u64)
     }
 
+    /// Every path in a folder under `prefix`, in order.
     pub fn scan_prefix(&self, folder: FolderId, prefix: &str) -> Result<Vec<(String, FileMeta)>> {
         let txn = db_err!(self.db.begin_read())?;
         let table = db_err!(txn.open_table(FILES))?;
@@ -821,6 +837,23 @@ impl Index {
         Ok(())
     }
 
+    /// Files, bytes and tombstones in one pass: what the panel shows, asked for
+    /// after every change. Three passes over the same rows cost three times as
+    /// much and could disagree with each other.
+    pub fn totals(&self, folder: FolderId) -> Result<Totals> {
+        let mut t = Totals::default();
+        self.for_each(folder, |_, m| {
+            if m.is_deleted() {
+                t.tombstones += 1;
+            } else {
+                t.files += 1;
+                t.bytes = t.bytes.saturating_add(m.size);
+            }
+            Ok(())
+        })?;
+        Ok(t)
+    }
+
     /// Live files in a folder. **Tombstones are not files** — counting them
     /// would inflate the denominator the deletion guard divides by, which is
     /// exactly the direction that makes the guard let a folder-wipe through.
@@ -960,6 +993,25 @@ impl Index {
     /// would leave most of the folder stale, and sweeping then would delete
     /// files that are still there.
     pub fn sweep_stale(&self, folder: FolderId, generation: u64, device: PeerId) -> Result<u64> {
+        self.sweep_stale_where(folder, generation, device, |_| Ok(true))
+    }
+
+    /// [`Index::sweep_stale`], asking `gone` about each path before burying it.
+    ///
+    /// What a walk did not list is only a *candidate*. A symlink, a directory
+    /// that would not open for a moment, a file under a mount the walk does
+    /// not cross: all of those are missing from the walk and present on disk.
+    /// Live, seventy-eight links were buried by every hourly scan and dug up
+    /// again by the next sync, for eleven days.
+    ///
+    /// An error from `gone` stops the sweep with that chunk untouched.
+    pub fn sweep_stale_where(
+        &self,
+        folder: FolderId,
+        generation: u64,
+        device: PeerId,
+        mut gone: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<u64> {
         const CHUNK: usize = 10_000;
         let now = now_ns();
         let mut removed = 0u64;
@@ -1008,6 +1060,13 @@ impl Index {
             if stale.is_empty() && last_key.is_none() {
                 break;
             }
+            let mut confirmed = Vec::with_capacity(stale.len());
+            for (p, was) in stale {
+                if gone(&p)? {
+                    confirmed.push((p, was));
+                }
+            }
+            let stale = confirmed;
             if !stale.is_empty() {
                 let mut ing = self.ingest()?;
                 for (p, was) in &stale {
@@ -1154,6 +1213,36 @@ impl Index {
     /// scan rather than in the steady state.
     pub fn compact(&mut self) -> Result<bool> {
         db_err!(self.db.compact())
+    }
+
+    /// [`Index::compact`], when the file has grown to more than four times the
+    /// pages in use. Returns its size before and after, or `None` when it was
+    /// left alone.
+    ///
+    /// For the start of a process, the one moment nothing else has the index
+    /// open. Measured live: a 4.3 GB file with half a gigabyte in use, brought
+    /// down to 1.0 GB in ten seconds. Four times and not two, because two is
+    /// what compaction itself leaves, and it would run again at every start.
+    pub fn compact_if_bloated(&mut self, path: &Path) -> Result<Option<(u64, u64)>> {
+        // Below this the space is not worth the wait, nor the question.
+        const WORTH_IT: u64 = 1 << 30;
+        let before = self.size_on_disk(path);
+        if before < WORTH_IT {
+            return Ok(None);
+        }
+        let used = {
+            let txn = db_err!(self.db.begin_write())?;
+            let st = db_err!(txn.stats())?;
+            // Not `fragmented_bytes`: that counts the empty part of the file too.
+            let used = st.allocated_pages() * st.page_size() as u64;
+            db_err!(txn.abort())?;
+            used
+        };
+        if before <= used.saturating_mul(4) {
+            return Ok(None);
+        }
+        self.compact()?;
+        Ok(Some((before, self.size_on_disk(path))))
     }
 
     /// One read transaction for many lookups in a row.

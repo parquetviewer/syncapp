@@ -153,7 +153,14 @@ impl Changes {
         for dir in &self.dirs {
             // A directory that no longer exists takes everything under it, and
             // the prefix scan below already covers that case.
-            let present: HashSet<String> = list(dir).unwrap_or_default().into_iter().collect();
+            //
+            // One that could not be *read* takes nothing: that says nothing
+            // about what is in it.
+            let present: HashSet<String> = match list(dir) {
+                Ok(names) => names.into_iter().collect(),
+                Err(e) if crate::walk::is_absent(&e) => HashSet::new(),
+                Err(_) => continue,
+            };
             // Only direct children: a nested directory reports its own. Read
             // as children rather than as the whole subtree filtered down — a
             // deletion at the root of a two-million-file folder used to load
@@ -199,28 +206,44 @@ impl Changes {
             self.needs_rescan = true;
         }
 
+        // A feed that names files in a folder which is no longer there would
+        // have every one of them deleted. The caller keeps its place and asks
+        // again; see [`crate::index::Error::Unreachable`].
+        let unreachable = || crate::index::Error::Unreachable(root.display().to_string());
+        if !walk::folder_is_there(root) {
+            return Err(unreachable());
+        }
         // Reloaded each time: the file is human-sized, and a fresh read costs
         // less than any staleness bug.
-        let rules = crate::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new);
+        let rules = crate::ignore_rules::IgnoreRules::try_load(root)
+            .map_err(|e| {
+                crate::index::Error::Unreachable(format!(
+                    "{}: {e}",
+                    crate::ignore_rules::IGNORE_FILE
+                ))
+            })?
+            .map(std::sync::Arc::new);
         if self.needs_rescan {
             // The feed lost track; the full pass is the only honest recovery.
             let st = Scanner::new(index, folder)
                 .device(device)
-                .rules(rules.clone())
-                .scan(walk::walk_with(root, 0, rules), |e| {
-                    walk::hash_file(root, e)
-                })?;
+                .rules(rules)
+                .scan_folder(root)?;
             return Ok(st.seen + st.deleted);
         }
 
         self.resolve_ids(index, folder)?;
 
+        let mut looker = walk::Looker::new(root);
         let mut present = Vec::new();
         let mut gone: Vec<String> = Vec::new();
         for p in &self.paths {
-            match walk::stat_entry(root, p) {
-                Some(e) => present.push(e),
-                None => gone.push(p.clone()),
+            match looker.look(p) {
+                walk::Look::File(e) => present.push(e),
+                walk::Look::Gone => gone.push(p.clone()),
+                // Nothing is known about it, so nothing is said. The next
+                // event, or the hourly scan, asks again.
+                walk::Look::Unknown => {}
             }
         }
         gone.extend(self.deletions_in_dirs(index, folder, |d| walk::list_dir(root, d))?);
@@ -232,7 +255,7 @@ impl Changes {
         // under it is gone too. A moved directory's old name arrives this way
         // from FSEvents: as a tree that is not there.
         for p in self.paths.iter().chain(&self.dirs).chain(&self.trees) {
-            if p.is_empty() || walk::full_path(root, p).exists() {
+            if p.is_empty() || looker.stands(p) {
                 continue;
             }
             gone.extend(live_under(index, folder, p)?);
@@ -253,7 +276,7 @@ impl Changes {
                 } else {
                     format!("{d}/{sub}")
                 };
-                if walk::full_path(root, &sd).exists() {
+                if looker.stands(&sd) {
                     continue;
                 }
                 gone.extend(live_under(index, folder, &sd)?);
@@ -267,6 +290,9 @@ impl Changes {
         let moved: Vec<walk::Walk> = self
             .trees
             .iter()
+            // One renamed in case only is reported under both names, and the
+            // disk would walk it under either.
+            .filter(|t| looker.stands(t))
             .map(|t| walk::walk_under(root, t, 0, rules.clone()))
             .collect();
 
@@ -281,6 +307,24 @@ impl Changes {
                 .flatten()
                 .is_some_and(|m| !m.is_deleted())
         });
+        // And the last word belongs to the disk. Everything above *infers* an
+        // absence — from a listing, from a parent that has gone — and a file
+        // that is there after all, a link the listing leaves out for one, is
+        // looked at like any other.
+        let named: HashSet<String> = present.iter().map(|e| e.path.clone()).collect();
+        gone.retain(|p| match looker.look(p) {
+            walk::Look::Gone => true,
+            walk::Look::File(e) => {
+                if !named.contains(p) {
+                    present.push(e);
+                }
+                false
+            }
+            walk::Look::Unknown => false,
+        });
+        if !gone.is_empty() && !walk::folder_is_there(root) {
+            return Err(unreachable());
+        }
 
         let st = Scanner::new(index, folder)
             .device(device)

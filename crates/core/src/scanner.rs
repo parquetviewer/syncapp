@@ -54,6 +54,10 @@ pub struct ScanStats {
     pub errors: u64,
     /// Tombstoned by the sweep because no scan of this generation saw them.
     pub deleted: u64,
+    /// In the index, not listed by the walk, and the disk would not say
+    /// whether they are there. Left as they were: not being able to look is
+    /// not a deletion.
+    pub unreachable: u64,
     /// Hashed, and found to differ from content the index already held — a real
     /// local edit, and the only thing that bumps a version vector. Always at
     /// most [`ScanStats::hashed`]; the gap is files that were touched without
@@ -493,11 +497,67 @@ impl<'a> Scanner<'a> {
     /// remained was the raw per-file cost of the index operations, which is why
     /// reads and writes now go through [`crate::index::Ingest::get_many`] and
     /// [`crate::index::Ingest::put_many`].
+    ///
+    /// Whatever `entries` leaves out is taken to be gone. For a real folder
+    /// that is not a safe thing to assume, and [`Scanner::scan_folder`] is the
+    /// one to call.
     pub fn scan<I, H>(&self, entries: I, hash: H) -> Result<ScanStats>
     where
         I: IntoIterator<Item = ScanEntry>,
         // The walk is pulled from the index half of the pipeline, which runs on
         // the other side of a `rayon::join`.
+        I::IntoIter: Send,
+        H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
+    {
+        self.scan_against(entries, hash, None)
+    }
+
+    /// Walks the folder at `root` and brings the index in line with it.
+    ///
+    /// [`Scanner::scan`] over a real walk, with the one check that needs the
+    /// disk: nothing is recorded as deleted because the walk did not mention
+    /// it, only because the disk was asked about that very path and said it is
+    /// not there. A folder that cannot be read at all is an error, and leaves
+    /// the index alone.
+    pub fn scan_folder(&self, root: &std::path::Path) -> Result<ScanStats> {
+        if !crate::walk::folder_is_there(root) {
+            return Err(crate::index::Error::Unreachable(root.display().to_string()));
+        }
+        let mut walk = crate::walk::walk_with(root, 0, self.rules.clone());
+        let stats = std::sync::Arc::clone(&walk.stats);
+        let st = self.scan_against(
+            walk.by_ref(),
+            |e| crate::walk::hash_file(root, e),
+            Some(root),
+        )?;
+        // Temporaries of writes that were cut off. An hour old, so not one
+        // that is being written this moment.
+        for left in stats
+            .leftovers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            let old = std::fs::metadata(left)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+            if old {
+                let _ = std::fs::remove_file(left);
+            }
+        }
+        Ok(st)
+    }
+
+    fn scan_against<I, H>(
+        &self,
+        entries: I,
+        hash: H,
+        root: Option<&std::path::Path>,
+    ) -> Result<ScanStats>
+    where
+        I: IntoIterator<Item = ScanEntry>,
         I::IntoIter: Send,
         H: Fn(&ScanEntry) -> std::io::Result<ContentHash> + Sync,
     {
@@ -510,11 +570,13 @@ impl<'a> Scanner<'a> {
         // is *forgotten* — removed without a tombstone — before the walk's
         // absence of it can look like a deletion. This is what makes turning
         // a rule on over a live folder safe: nothing about it propagates.
-        if let Some(rules) = &self.rules {
-            let rules = std::sync::Arc::clone(rules);
-            self.index
-                .forget_matching(self.folder, move |p| rules.matches(p))?;
-        }
+        //
+        // Caches the same way, whether or not there are rules: the walk's
+        // entries for them are dropped below, so a row for one would look
+        // stale for ever.
+        self.index.forget_matching(self.folder, |p| {
+            crate::versions::is_regenerable(p) || self.ignored(p)
+        })?;
 
         let generation = self.index.next_generation(self.folder)?;
         let mut side = self.side(generation)?;
@@ -534,9 +596,53 @@ impl<'a> Scanner<'a> {
         side.finish()?;
 
         let mut st = side.st;
-        st.deleted = self
-            .index
-            .sweep_stale(self.folder, generation, self.device)?;
+        let Some(root) = root else {
+            st.deleted = self
+                .index
+                .sweep_stale(self.folder, generation, self.device)?;
+            return Ok(st);
+        };
+
+        let mut looker = crate::walk::Looker::new(root);
+        let mut there: Vec<ScanEntry> = Vec::new();
+        let mut unreachable = 0u64;
+        st.deleted = self.index.sweep_stale_where(
+            self.folder,
+            generation,
+            self.device,
+            |path| match looker.look(path) {
+                // Every path in an unplugged drive is "not found" too, and it
+                // can be unplugged halfway through a scan.
+                crate::walk::Look::Gone if !crate::walk::folder_is_there(root) => {
+                    Err(crate::index::Error::Unreachable(root.display().to_string()))
+                }
+                crate::walk::Look::Gone => Ok(true),
+                crate::walk::Look::File(e) => {
+                    there.push(e);
+                    Ok(false)
+                }
+                crate::walk::Look::Unknown => {
+                    unreachable += 1;
+                    Ok(false)
+                }
+            },
+        )?;
+        st.unreachable = unreachable;
+        // There after all, so scanned like the rest: read if the stat moved,
+        // and stamped as seen.
+        if !there.is_empty() {
+            let mut side = self.side(generation)?;
+            run_pipeline(&mut side, there.into_iter(), &hash, CHUNK)?;
+            side.finish()?;
+            st.seen += side.st.seen;
+            st.unchanged += side.st.unchanged;
+            st.hashed += side.st.hashed;
+            st.vanished += side.st.vanished;
+            st.errors += side.st.errors;
+            st.edited += side.st.edited;
+            st.adopted += side.st.adopted;
+            st.bytes_hashed += side.st.bytes_hashed;
+        }
         Ok(st)
     }
 

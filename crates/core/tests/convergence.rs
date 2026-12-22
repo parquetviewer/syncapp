@@ -606,6 +606,11 @@ fn conflict_copies(p: &Peer) -> Vec<Vec<u8>> {
 struct Outcome {
     stats: (SessionStats, SessionStats),
     error: Option<String>,
+    /// Both sides said they were finished. A session that was not cut and
+    /// did not fail has no other way to end: one that simply stops talking
+    /// is a daemon waiting two minutes for its stall detector, and deletions
+    /// that are never applied because they wait for the end.
+    done: bool,
 }
 
 /// One session between the two peers, started by `first`. `cut` abandons it
@@ -676,7 +681,8 @@ fn session(
             .unwrap_or_default()
     ));
     probe(peers, w);
-    Outcome { stats, error }
+    let done = sa.is_done() && sb.is_done();
+    Outcome { stats, error, done }
 }
 
 /// With `SYNCAPP_FUZZ_PATH` set, what each peer holds there, after each step.
@@ -763,6 +769,12 @@ fn case(seed: u64) -> Result<(), (String, Vec<String>)> {
                     if live { ", files changing" } else { "" }
                 ));
                 let o = session(&peers, &mut w, &fs, first, cut, live);
+                if cut.is_none() && o.error.is_none() && !o.done {
+                    return Err((
+                        "a session fell silent before both sides were finished".into(),
+                        w.log,
+                    ));
+                }
                 if let Some(e) = o.error {
                     w.log.push(format!("  session error: {e}"));
                 }
@@ -795,6 +807,9 @@ fn case(seed: u64) -> Result<(), (String, Vec<String>)> {
         ));
         if o.error.is_some() {
             return Err(("a session failed with nothing changing".into(), w.log));
+        }
+        if !o.done {
+            return Err(("a session never finished with nothing changing".into(), w.log));
         }
         if quiet(&o) {
             settled = true;

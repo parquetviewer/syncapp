@@ -390,7 +390,7 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
         }
         let part = partial_path(&self.root, path);
         if let Some(parent) = part.parent() {
-            self.fs.create_dir_all(parent)?;
+            crate::fs::create_dirs_in(self.fs, &self.root, parent)?;
         }
         for (index, data) in blocks {
             let at = *index as u64 * BLOCK as u64;
@@ -461,8 +461,12 @@ impl<'a, F: FileSystem> Receiver<'a, F> {
         });
 
         applier.write_streamed(path, chunks)?;
-        self.discard(path)?;
-        Ok(true)
+        // The file is in place. A partial that will not go is clutter, and
+        // reporting it as a failure left a finished file unrecorded.
+        match self.discard(path) {
+            Err(e) if e.is_simulated_crash() => Err(e),
+            _ => Ok(true),
+        }
     }
 
     /// Drops a partial file. Absent is the desired state, not a failure.

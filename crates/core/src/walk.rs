@@ -13,6 +13,7 @@
 //! the whole process. The channel is bounded so the walk blocks on the index
 //! instead of racing ahead of it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +37,10 @@ pub struct WalkStats {
     pub symlinks: AtomicU64,
     /// Directories that could not be read, permissions being the usual cause.
     pub errors: AtomicU64,
+    /// Temporaries of the engine's own, left by a write that was cut off. Not
+    /// part of the folder; [`crate::scanner::Scanner::scan_folder`] removes
+    /// the old ones.
+    pub leftovers: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 pub struct Walk {
@@ -209,6 +214,12 @@ fn walk_from(
                         Some(p) => p,
                         None => return WalkState::Continue,
                     };
+                    if is_temp_path(&path) {
+                        if let Ok(mut l) = stats.leftovers.lock() {
+                            l.push(entry.path().to_path_buf());
+                        }
+                        return WalkState::Continue;
+                    }
 
                     let scan_entry = ScanEntry {
                         path,
@@ -321,12 +332,6 @@ pub fn list_dir(root: &Path, rel: &str) -> std::io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Stats one path the watcher named.
-///
-/// `None` means it is gone — which for a change feed is the normal case, not an
-/// error, and is how a caller separates the watcher's dirty set into the
-/// `present` and `gone` halves that
-/// [`crate::scanner::Scanner::apply_changes`] wants.
 /// Whether a folder-relative path belongs to the engine rather than the folder.
 ///
 /// The walk above prunes [`crate::CONTROL_DIR`] before descending into it, which
@@ -342,13 +347,200 @@ pub fn list_dir(root: &Path, rel: &str) -> std::io::Result<Vec<String>> {
 /// handed to everybody — precisely what putting it outside the folder was meant
 /// to prevent. Trash entries are worse: they hand back the file a deletion just
 /// removed.
+///
+/// So is a temporary the applier is writing beside its destination: for the
+/// moment it exists it is half of somebody else's file.
 pub fn is_control_path(rel: &str) -> bool {
     let rel = rel.strip_prefix('/').unwrap_or(rel);
+    if is_temp_path(rel) {
+        return true;
+    }
     match rel.strip_prefix(crate::CONTROL_DIR) {
         // The directory itself, or anything beneath it. A file merely *starting*
         // with those characters — `.syncapp-notes.txt` — is an ordinary file.
         Some(rest) => rest.is_empty() || rest.starts_with(['/', '\\']),
         None => false,
+    }
+}
+
+/// How the name of every temporary the engine writes into the folder begins.
+///
+/// A file is staged beside its destination, not in [`crate::CONTROL_DIR`]:
+/// that is what gives it the destination's volume, so the rename stays atomic,
+/// and the destination directory's inherited permissions. It used to be called
+/// `<name>.tmp`, which is a name people use — receiving `report.txt` wrote
+/// over a `report.txt.tmp` of the user's own and then renamed it away.
+pub const TEMP_PREFIX: &str = ".syncapp-tmp-";
+
+/// The temporary for a destination: short and of one length whatever the
+/// destination is called, so a name already as long as the disk allows can
+/// still be staged.
+pub fn temp_name(rel: &str) -> String {
+    let hash = blake3::hash(rel.as_bytes()).to_hex();
+    format!("{TEMP_PREFIX}{}", &hash[..24])
+}
+
+/// Whether a folder-relative path is one of those.
+pub fn is_temp_path(rel: &str) -> bool {
+    rel.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|n| n.starts_with(TEMP_PREFIX))
+}
+
+/// Whether the folder itself can be read at all.
+///
+/// Asked before anything missing from it is called deleted. A drive that was
+/// unplugged and a share that dropped answer "not found" for every path in
+/// them, exactly as a folder somebody emptied does.
+pub fn folder_is_there(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok()
+}
+
+/// What stands on disk at a path the index or the change feed named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Look {
+    /// A file, under exactly this name.
+    File(ScanEntry),
+    /// Nothing of this name: deleted, moved away, or renamed in case only.
+    Gone,
+    /// The disk would not say: no permission, a device error. **Not** a
+    /// deletion — the file may be there in full.
+    Unknown,
+}
+
+/// Answers [`Look`] for many paths, reading each directory at most once.
+///
+/// Every deletion this engine records passes through here, because a deletion
+/// is the one conclusion that travels: recorded wrongly on one machine, it
+/// removes a file from all of them. "The walk did not list it" and "it could
+/// not be opened" both used to count.
+pub struct Looker<'a> {
+    root: &'a Path,
+    spellings: Spellings,
+}
+
+impl<'a> Looker<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            spellings: Spellings::default(),
+        }
+    }
+
+    pub fn look(&mut self, rel: &str) -> Look {
+        match std::fs::metadata(full_path(self.root, rel)) {
+            Ok(m) if m.is_file() => {
+                if self.elsewhere(rel) {
+                    return Look::Gone;
+                }
+                Look::File(ScanEntry {
+                    path: rel.to_string(),
+                    size: m.len(),
+                    mtime_ns: mtime_ns(&m),
+                    file_id: file_id(&m),
+                })
+            }
+            // A directory, or something that is no file at all, stands there.
+            Ok(_) => Look::Gone,
+            Err(e) if is_absent(&e) => Look::Gone,
+            Err(_) => Look::Unknown,
+        }
+    }
+
+    /// Whether anything, file or directory, stands at exactly this name — or
+    /// might, when the disk will not say.
+    pub fn stands(&mut self, rel: &str) -> bool {
+        match std::fs::metadata(full_path(self.root, rel)) {
+            Ok(_) => !self.elsewhere(rel),
+            Err(e) => !is_absent(&e),
+        }
+    }
+
+    fn elsewhere(&mut self, rel: &str) -> bool {
+        let root = self.root;
+        self.spellings
+            .other(rel, |dir| {
+                let at = if dir.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    full_path(root, dir)
+                };
+                let mut names = Vec::new();
+                for e in std::fs::read_dir(at).ok()? {
+                    names.push(e.ok()?.file_name().to_string_lossy().into_owned());
+                }
+                Some(names)
+            })
+            .is_some()
+    }
+}
+
+/// An error that says there is no such file, rather than that it could not be
+/// got at. A path running through what is now a file is absent too.
+pub(crate) fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// How names are really spelled on disk.
+///
+/// Windows and macOS open `notes.txt` when asked for `Notes.txt`. The index
+/// holds those as two paths, so after a rename that changed only the case both
+/// looked alive — and the deletion of the old spelling, reaching the other
+/// machine, removed the file under the new one.
+#[derive(Debug, Default)]
+pub(crate) struct Spellings {
+    /// Per directory: lower-cased name → the spellings present. `None` where
+    /// the directory could not be read.
+    dirs: HashMap<String, Option<HashMap<String, Vec<String>>>>,
+}
+
+impl Spellings {
+    /// The name `rel` really goes by, when that is a different one.
+    ///
+    /// Only for a path the disk answered for. `None` means "as asked, or
+    /// cannot tell": another spelling has to be *seen* before the one asked
+    /// for is called absent, so a file created since the directory was read is
+    /// not mistaken for one that has gone.
+    pub(crate) fn other(
+        &mut self,
+        rel: &str,
+        mut list: impl FnMut(&str) -> Option<Vec<String>>,
+    ) -> Option<String> {
+        let mut actual = String::with_capacity(rel.len());
+        let mut differs = false;
+        for want in rel.split('/') {
+            let names = self.dirs.entry(actual.clone()).or_insert_with(|| {
+                let mut by_lower: HashMap<String, Vec<String>> = HashMap::new();
+                for n in list(&actual)? {
+                    by_lower.entry(n.to_lowercase()).or_default().push(n);
+                }
+                Some(by_lower)
+            });
+            let found = names
+                .as_ref()
+                .and_then(|m| m.get(&want.to_lowercase()))
+                .filter(|v| !v.iter().any(|n| n == want))
+                .and_then(|v| v.first());
+            if !actual.is_empty() {
+                actual.push('/');
+            }
+            match found {
+                Some(n) => {
+                    differs = true;
+                    actual.push_str(n);
+                }
+                None => actual.push_str(want),
+            }
+        }
+        differs.then_some(actual)
+    }
+
+    /// Forgets everything read, after the names were changed.
+    pub(crate) fn clear(&mut self) {
+        self.dirs.clear();
     }
 }
 
@@ -400,6 +592,10 @@ fn is_windows_device(component: &str) -> bool {
             && stem.as_bytes()[3] != b'0')
 }
 
+/// Stats one path the watcher named. `None` when no file could be found there.
+///
+/// Says nothing about *why*, so it is not the thing to decide a deletion on:
+/// that is [`Looker`].
 pub fn stat_entry(root: &Path, rel: &str) -> Option<ScanEntry> {
     let full = full_path(root, rel);
     let meta = std::fs::metadata(&full).ok()?;

@@ -24,15 +24,14 @@
 //! The journal here stands in for the index. It is replaced atomically, which
 //! is what an index commit will do too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::fs::{Error, FileSystem, Result};
+use crate::fs::{Error, FileHandle, FileSystem, Result};
 
 pub const DATA_DIR: &str = "data";
 pub const JOURNAL: &str = "journal";
 pub const JOURNAL_TMP: &str = "journal.tmp";
-pub const TMP_SUFFIX: &str = ".tmp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSpec {
@@ -189,42 +188,56 @@ impl<'a, F: FileSystem> Applier<'a, F> {
     /// * **`sync_dir` last.** Contents are durable by then; this is what makes
     ///   the *names* durable, and it costs 0.4%.
     pub fn write_batch(&self, chunk: &[FileSpec]) -> Result<()> {
+        match self.write_each(chunk)?.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Applier::write_batch`] for files that have nothing to do with each
+    /// other: the ones that could not be written are returned, by position and
+    /// with the reason, and the rest are in place.
+    ///
+    /// A synced folder is one people work in, so on any given pass some file
+    /// in it is open in a program that will not let go. That used to end the
+    /// whole batch, and with it the session, over one file — and the next
+    /// session met the same file and ended there too.
+    ///
+    /// `Err` is for trouble that is not one file's: a full disk, a barrier the
+    /// device refused.
+    pub fn write_each(&self, chunk: &[FileSpec]) -> Result<Vec<(usize, Error)>> {
+        let mut failed: Vec<(usize, Error)> = Vec::new();
         if chunk.is_empty() {
-            return Ok(());
+            return Ok(failed);
         }
         let data = self.data_dir();
-        let mut renames: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(chunk.len());
+        let mut renames: Vec<(usize, PathBuf, PathBuf)> = Vec::with_capacity(chunk.len());
         let mut barrier_handle = None;
 
-        // Distinct parents first, so a nested path does not fail on a missing
+        // Distinct parents, so a nested path does not fail on a missing
         // directory — and so the directories are also what `sync_dir` covers.
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for spec in chunk {
-            if let Some(parent) = std::path::Path::new(&spec.name).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let full = data.join(parent);
-                if !dirs.contains(&full) {
-                    self.fs.create_dir_all(&full)?;
-                    dirs.push(full);
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for (i, spec) in chunk.iter().enumerate() {
+            let staged = self
+                .make_parent(&spec.name, &mut dirs)
+                .and_then(|()| self.stage(&spec.name, |h| self.fs.write_all(h, &spec.content)));
+            let (tmp, h) = match staged {
+                Ok(s) => s,
+                Err(e) if e.is_everyones() => {
+                    self.drop_temps(&renames);
+                    return Err(e);
                 }
-            }
-        }
-
-        for spec in chunk {
-            let final_path = data.join(&spec.name);
-            let tmp_path = data.join(format!("{}{}", spec.name, TMP_SUFFIX));
-
-            let mut h = self.fs.create(&tmp_path)?;
-            self.fs.write_all(&mut h, &spec.content)?;
-            self.fs.flush_file(&h)?;
-
+                Err(e) => {
+                    failed.push((i, e));
+                    continue;
+                }
+            };
             if barrier_handle.is_none() {
                 barrier_handle = Some(h);
             } else {
                 self.fs.close(h)?;
             }
-            renames.push((tmp_path, final_path));
+            renames.push((i, tmp, data.join(&spec.name)));
         }
 
         if let Some(h) = barrier_handle.take() {
@@ -232,8 +245,14 @@ impl<'a, F: FileSystem> Applier<'a, F> {
             self.fs.close(h)?;
         }
 
-        for (tmp, fin) in &renames {
-            self.fs.rename(tmp, fin)?;
+        for (i, tmp, fin) in &renames {
+            if let Err(e) = self.fs.rename(tmp, fin) {
+                if e.is_everyones() {
+                    return Err(e);
+                }
+                let _ = self.fs.remove(tmp);
+                failed.push((*i, e));
+            }
         }
         // Every directory the batch touched, not just the root: a name is only
         // durable once *its own* parent has been synced.
@@ -241,7 +260,51 @@ impl<'a, F: FileSystem> Applier<'a, F> {
         for d in &dirs {
             self.fs.sync_dir(d)?;
         }
+        Ok(failed)
+    }
+
+    /// Creates the directory `name` goes into, unless `made` already has it.
+    fn make_parent(&self, name: &str, made: &mut BTreeSet<PathBuf>) -> Result<()> {
+        if let Some(parent) = Path::new(name).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let full = self.data_dir().join(parent);
+            if !made.contains(&full) {
+                crate::fs::create_dirs_in(self.fs, &self.data, &full)?;
+                made.insert(full);
+            }
+        }
         Ok(())
+    }
+
+    /// Writes a temporary beside `name`'s destination and flushes it, leaving
+    /// nothing behind if that fails. See [`crate::walk::TEMP_PREFIX`].
+    fn stage(
+        &self,
+        name: &str,
+        fill: impl FnOnce(&mut FileHandle) -> Result<()>,
+    ) -> Result<(PathBuf, FileHandle)> {
+        let tmp = self
+            .data_dir()
+            .join(name)
+            .with_file_name(crate::walk::temp_name(name));
+        let mut h = self.fs.create(&tmp)?;
+        match fill(&mut h).and_then(|()| self.fs.flush_file(&h)) {
+            Ok(()) => Ok((tmp, h)),
+            Err(e) => {
+                if !e.is_simulated_crash() {
+                    let _ = self.fs.close(h);
+                    let _ = self.fs.remove(&tmp);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn drop_temps(&self, renames: &[(usize, PathBuf, PathBuf)]) {
+        for (_, tmp, _) in renames {
+            let _ = self.fs.remove(tmp);
+        }
     }
 
     /// Writes one file durably from a stream of chunks.
@@ -257,30 +320,26 @@ impl<'a, F: FileSystem> Applier<'a, F> {
         I: IntoIterator<Item = Result<Vec<u8>>>,
     {
         let data = self.data_dir();
-        let final_path = data.join(name);
-        let tmp_path = data.join(format!("{name}{TMP_SUFFIX}"));
-
-        let mut parent_dir = None;
-        if let Some(parent) = Path::new(name).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let full = data.join(parent);
-            self.fs.create_dir_all(&full)?;
-            parent_dir = Some(full);
-        }
-
-        let mut h = self.fs.create(&tmp_path)?;
-        for chunk in chunks {
-            self.fs.write_all(&mut h, &chunk?)?;
-        }
-        self.fs.flush_file(&h)?;
+        let mut dirs = BTreeSet::new();
+        self.make_parent(name, &mut dirs)?;
+        let (tmp, h) = self.stage(name, |h| {
+            for chunk in chunks {
+                self.fs.write_all(h, &chunk?)?;
+            }
+            Ok(())
+        })?;
         self.fs.barrier(&h)?;
         self.fs.close(h)?;
 
-        self.fs.rename(&tmp_path, &final_path)?;
+        if let Err(e) = self.fs.rename(&tmp, &data.join(name)) {
+            if !e.is_simulated_crash() {
+                let _ = self.fs.remove(&tmp);
+            }
+            return Err(e);
+        }
         self.fs.sync_dir(&data)?;
-        if let Some(d) = parent_dir {
-            self.fs.sync_dir(&d)?;
+        for d in &dirs {
+            self.fs.sync_dir(d)?;
         }
         Ok(())
     }
@@ -294,7 +353,7 @@ impl<'a, F: FileSystem> Applier<'a, F> {
             return Ok(0);
         }
         let data = self.data_dir();
-        let mut dirs: Vec<PathBuf> = vec![data.clone()];
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::from([data.clone()]);
         let mut removed = 0usize;
 
         for p in paths {
@@ -305,10 +364,8 @@ impl<'a, F: FileSystem> Applier<'a, F> {
                 Err(e) if e.is_not_found() => {}
                 Err(e) => return Err(e),
             }
-            if let Some(parent) = full.parent()
-                && !dirs.iter().any(|d| d == parent)
-            {
-                dirs.push(parent.to_path_buf());
+            if let Some(parent) = full.parent() {
+                dirs.insert(parent.to_path_buf());
             }
         }
         for d in &dirs {
@@ -385,7 +442,7 @@ impl<'a, F: FileSystem> Applier<'a, F> {
 fn is_temp(p: &Path) -> bool {
     p.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(TMP_SUFFIX))
+        .is_some_and(|n| n == JOURNAL_TMP || crate::walk::is_temp_path(n))
 }
 
 /// Convenience for callers that want to distinguish a simulated crash from a

@@ -77,6 +77,9 @@ impl FileSystem for Watched {
     fn remove(&self, p: &Path) -> syncapp_core::fs::Result<()> {
         self.inner.remove(p)
     }
+    fn create_dir(&self, p: &Path) -> syncapp_core::fs::Result<()> {
+        self.inner.create_dir(p)
+    }
     fn create_dir_all(&self, p: &Path) -> syncapp_core::fs::Result<()> {
         self.inner.create_dir_all(p)
     }

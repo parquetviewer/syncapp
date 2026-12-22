@@ -37,7 +37,6 @@ use syncapp_core::net::discovery::{Discovery, moved_to};
 use syncapp_core::net::quic::QuicNode;
 use syncapp_core::scanner::Scanner;
 use syncapp_core::util::human_count;
-use syncapp_core::walk;
 use syncapp_core::watcher::Watcher;
 
 #[derive(Args)]
@@ -278,10 +277,23 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     std::fs::create_dir_all(&fstate)?;
     // Shared, because a held batch's report reads it from a thread of its own
     // — see `crate::held` for why that may not happen on the loop.
-    let index = Arc::new(
-        Index::open_default(&fstate.join("index.redb"))
-            .map_err(|e| anyhow::anyhow!("opening index: {e}"))?,
-    );
+    let index_file = fstate.join("index.redb");
+    let mut index =
+        Index::open_default(&index_file).map_err(|e| anyhow::anyhow!("opening index: {e}"))?;
+    // Now or not at all: it needs the index to itself. A failure costs disk
+    // space and nothing else.
+    let t = Instant::now();
+    match index.compact_if_bloated(&index_file) {
+        Ok(Some((before, after))) => println!(
+            "  index         {} -> {}, compacted in {:.1} s",
+            syncapp_core::util::human_bytes(before),
+            syncapp_core::util::human_bytes(after),
+            t.elapsed().as_secs_f64()
+        ),
+        Ok(None) => {}
+        Err(e) => println!("  index         not compacted: {e}"),
+    }
+    let index = Arc::new(index);
 
     let ttl = syncapp_core::index::DEFAULT_TOMBSTONE_TTL;
     let cutoff = syncapp_core::index::now_ns() - ttl.as_nanos() as i64;
@@ -350,15 +362,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         );
     }
 
-    let trash = syncapp_core::safety::Trash::new(&root);
-    if let Ok(st) = trash.sweep(&fs)
-        && st.expired + st.over_cap > 0
-    {
-        println!(
-            "  trash         {} expired entries removed",
-            st.expired + st.over_cap
-        );
-    }
+    sweep_trash(&fs, &root);
 
     // ---- watcher first, then scan: nothing between them is missed ----------
     let saved = index
@@ -372,14 +376,18 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             println!("  journal       position no longer usable; rescanning");
         }
         let t = Instant::now();
-        let rules = folder_rules(&root);
-        let st = Scanner::new(&index, folder)
-            .device(me.id())
-            .rules(rules.clone())
-            .scan(walk::walk_with(&root, 0, rules), |e| {
-                walk::hash_file(&root, e)
-            })
-            .map_err(|e| anyhow::anyhow!("scanning: {e}"))?;
+        let st = loop {
+            match full_scan(&index, folder, &root, me.id()) {
+                Ok(st) => break st,
+                // Started at logon and nobody watching: giving up over a file
+                // some editor holds would mean no sync until the next logon.
+                Err(e @ syncapp_core::index::Error::Unreachable(_)) => {
+                    say_unreachable(&status, &e);
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Err(e) => bail!("scanning: {e}"),
+            }
+        };
         println!(
             "  scanned       {} files, {} hashed, {} tombstoned  ({:.1} s)",
             human_count(st.seen),
@@ -398,12 +406,10 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     {
+        let files = show_totals(&index, folder, &status);
         let mut st = status.lock().unwrap();
+        st.warnings.retain(|w| !w.starts_with(UNREACHABLE_WARNING));
         st.state = "watching".into();
-        st.files = index.count(folder).unwrap_or(0);
-        st.bytes = index.total_bytes(folder).unwrap_or(0);
-        st.tombstones = index.count_tombstones(folder).unwrap_or(0);
-        let files = st.files;
         st.event(format!("индекс готов: {} файлов", human_count(files)));
     }
 
@@ -491,6 +497,9 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // check once the sync's sessions finish; whether that audit is in flight.
     let mut verify_after: Option<String> = None;
     let mut verify_running = false;
+    // Peers whose session broke off since the button was pressed. There is
+    // nothing to check with them, and the reason is on the panel already.
+    let mut broke: HashSet<PeerId> = HashSet::new();
 
     // Manual addresses first, so a dead multicast domain cannot strand two
     // machines that can perfectly well reach each other. mDNS may still update
@@ -548,7 +557,15 @@ pub fn run(a: DaemonArgs) -> Result<()> {
     // earlier: "проверено в 03:46" about an answer computed at 03:48.
     let mut last_audit: HashMap<PeerId, Option<syncapp_core::session::Audit>> = HashMap::new();
     let mut last_locate: HashMap<PeerId, Option<syncapp_core::session::Locate>> = HashMap::new();
-    let mut rescans = 0u32;
+    // When the change feed was lost, over the last [`LOST_WINDOW`]. A count for
+    // the life of the process ended in a warning that never went away: ten
+    // losses in eleven days, each recovered from at once, read "раз за разом".
+    let mut lost: std::collections::VecDeque<Instant> = Default::default();
+    const LOST_WINDOW: Duration = Duration::from_secs(60 * 60);
+    const LOST_TOO_OFTEN: usize = 3;
+    const LOST_WARNING: &str = "журнал изменений теряется раз за разом — \
+                                каждое сканирование папки идёт с нуля";
+    const WATCHER_WARNING: &str = "наблюдатель падает: ";
     // `--once` bookkeeping. `once_talked` guards against the empty-run trap:
     // a fresh process is idle and owes nobody for the first moment of its life,
     // which without this would count as "converged" and exit before saying a
@@ -664,7 +681,31 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         if last_poll.elapsed() >= poll_every {
             last_poll = Instant::now();
             let t = Instant::now();
-            match watcher.poll() {
+            // Asked for outright: a folder that is moved away, or whose drive
+            // is unplugged, leaves no event in its own feed. What happened to
+            // it meanwhile is unknown, so its return is met with a full pass.
+            if !syncapp_core::walk::folder_is_there(&root) {
+                rescan_deferred = true;
+                say_unreachable(
+                    &status,
+                    &syncapp_core::index::Error::Unreachable(root.display().to_string()),
+                );
+            }
+            let polled = watcher.poll();
+            {
+                // Said while it is true, and not after.
+                while lost.front().is_some_and(|t| t.elapsed() > LOST_WINDOW) {
+                    lost.pop_front();
+                }
+                let mut st = status.lock().unwrap();
+                if lost.len() < LOST_TOO_OFTEN {
+                    st.warnings.retain(|w| w != LOST_WARNING);
+                }
+                if polled.is_ok() {
+                    st.warnings.retain(|w| !w.starts_with(WATCHER_WARNING));
+                }
+            }
+            match polled {
                 // A lost feed during a transfer is deferred, not obeyed.
                 //
                 // A rescan is not a listing: it re-reads and re-hashes every
@@ -693,65 +734,87 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                             .event("журнал потерян — пересканирую после передачи".to_string());
                     }
                 }
+                // A rescan was put off, and nothing is in its way now. Before the
+                // ordinary case, not after: on a folder that is never quiet
+                // there is always something in the feed, and the rescan waited
+                // behind it for as long as that lasted. It covers whatever this
+                // poll brought as well.
+                Ok(_) if rescan_deferred && !paired.iter().any(|p| hub.is_active(p)) => {
+                    let t = Instant::now();
+                    match full_scan(&index, folder, &root, me.id()) {
+                        Ok(st) => {
+                            rescan_deferred = false;
+                            index
+                                .set_watch_position(folder, &watcher.position())
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                            println!(
+                                "  rescanned     {} files, put off until now ({:.1} s)",
+                                human_count(st.seen),
+                                t.elapsed().as_secs_f64()
+                            );
+                            if st.edited + st.deleted > 0 {
+                                owed.extend(paired.iter().copied());
+                            }
+                            show_totals(&index, folder, &status);
+                            let mut sp = status.lock().unwrap();
+                            sp.warnings.retain(|w| !w.starts_with(UNREACHABLE_WARNING));
+                            sp.event(format!(
+                                "отложенное сканирование сделано: {} файлов",
+                                human_count(st.seen)
+                            ));
+                        }
+                        // Still not there. It stays owed.
+                        Err(e @ syncapp_core::index::Error::Unreachable(_)) => {
+                            say_unreachable(&status, &e);
+                        }
+                        Err(e) => bail!("rescanning: {e}"),
+                    }
+                }
                 Ok(changes) if !changes.is_empty() => {
                     let rescan = changes.needs_rescan;
-                    let n = apply_changes(&index, folder, &root, me.id(), changes)?;
-                    index
-                        .set_watch_position(folder, &watcher.position())
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let n = match changes.apply(&index, folder, &root, me.id()) {
+                        Ok(n) => n,
+                        // The folder, or its rules, cannot be read: a drive
+                        // unplugged, a file held open. These changes are lost
+                        // to the feed, so a full pass is owed — and nothing is
+                        // concluded about the folder until it can be made.
+                        Err(e @ syncapp_core::index::Error::Unreachable(_)) => {
+                            rescan_deferred = true;
+                            say_unreachable(&status, &e);
+                            0
+                        }
+                        Err(e) => bail!("applying changes: {e}"),
+                    };
+                    // Not while a rescan is owed: the saved place would be past
+                    // what was lost, and a restart would never look for it.
+                    if !rescan_deferred {
+                        index
+                            .set_watch_position(folder, &watcher.position())
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        status
+                            .lock()
+                            .unwrap()
+                            .warnings
+                            .retain(|w| !w.starts_with(UNREACHABLE_WARNING));
+                    }
                     if n > 0 {
                         println!("  changed       {} entries updated", human_count(n));
                         owed.extend(paired.iter().copied());
+                        show_totals(&index, folder, &status);
                         let mut st = status.lock().unwrap();
-                        st.files = index.count(folder).unwrap_or(0);
-                        st.bytes = index.total_bytes(folder).unwrap_or(0);
-                        st.tombstones = index.count_tombstones(folder).unwrap_or(0);
                         st.event(format!("{} изменений в папке", human_count(n)));
                         if rescan {
                             // Once is recovery; every poll is a broken feed
                             // burning the CPU. Either way it must be visible.
                             st.event("журнал потерян — полное пересканирование".to_string());
-                            rescans += 1;
-                            if rescans >= 3 {
-                                let w = "журнал изменений теряется раз за разом — \
-                                         каждое сканирование папки идёт с нуля"
-                                    .to_string();
-                                if !st.warnings.contains(&w) {
-                                    st.warnings.push(w);
-                                }
+                            lost.push_back(Instant::now());
+                            if lost.len() >= LOST_TOO_OFTEN
+                                && !st.warnings.iter().any(|w| w == LOST_WARNING)
+                            {
+                                st.warnings.push(LOST_WARNING.to_string());
                             }
                         }
                     }
-                }
-                // Nothing from the watcher. If a rescan was put off while a
-                // transfer ran, this is the moment it was waiting for.
-                Ok(_) if rescan_deferred && !paired.iter().any(|p| hub.is_active(p)) => {
-                    rescan_deferred = false;
-                    let t = Instant::now();
-                    let rules = folder_rules(&root);
-                    let st = Scanner::new(&index, folder)
-                        .device(me.id())
-                        .rules(rules.clone())
-                        .scan(walk::walk_with(&root, 0, rules), |e| {
-                            walk::hash_file(&root, e)
-                        })
-                        .map_err(|e| anyhow::anyhow!("rescanning: {e}"))?;
-                    index
-                        .set_watch_position(folder, &watcher.position())
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    println!(
-                        "  rescanned     {} files after the transfer ({:.1} s)",
-                        human_count(st.seen),
-                        t.elapsed().as_secs_f64()
-                    );
-                    let mut sp = status.lock().unwrap();
-                    sp.files = index.count(folder).unwrap_or(0);
-                    sp.bytes = index.total_bytes(folder).unwrap_or(0);
-                    sp.tombstones = index.count_tombstones(folder).unwrap_or(0);
-                    sp.event(format!(
-                        "пересканировано после передачи: {} файлов",
-                        human_count(st.seen)
-                    ));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -761,8 +824,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                     println!("  watcher       {e}");
                     let mut st = status.lock().unwrap();
                     st.event(format!("наблюдатель: {e}"));
-                    let w =
-                        format!("наблюдатель падает: {e} — локальные изменения НЕ отслеживаются");
+                    let w = format!("{WATCHER_WARNING}{e} — локальные изменения НЕ отслеживаются");
                     if !st.warnings.contains(&w) {
                         st.warnings.push(w);
                     }
@@ -810,31 +872,41 @@ pub fn run(a: DaemonArgs) -> Result<()> {
         // 2a. Periodically re-prove the index against the disk.
         if last_sweep.elapsed() >= sweep_every {
             last_sweep = Instant::now();
+            // Here as well as at the start: a daemon that runs for weeks let
+            // the trash grow past its cap, 12 GB against 10.
+            sweep_trash(&fs, &root);
             let before = index.count(folder).unwrap_or(0);
-            let rules = folder_rules(&root);
-            let swept = Scanner::new(&index, folder)
-                .device(me.id())
-                .rules(rules.clone())
-                .scan(walk::walk_with(&root, 0, rules), |e| {
-                    walk::hash_file(&root, e)
-                });
-            match swept {
+            match full_scan(&index, folder, &root, me.id()) {
                 Ok(st) => {
+                    // This was the full pass, whoever else was waiting for one.
+                    if rescan_deferred && !paired.iter().any(|p| hub.is_active(p)) {
+                        rescan_deferred = false;
+                    }
+                    if st.unreachable > 0 {
+                        println!(
+                            "  sweep         {} files could not be looked at; left as they were",
+                            human_count(st.unreachable)
+                        );
+                    }
+                    status
+                        .lock()
+                        .unwrap()
+                        .warnings
+                        .retain(|w| !w.starts_with(UNREACHABLE_WARNING));
                     let after = index.count(folder).unwrap_or(0);
                     if st.deleted > 0 || after != before {
                         println!("  swept         {} stale entries", human_count(st.deleted));
                         owed.extend(paired.iter().copied());
-                        let bytes = index.total_bytes(folder).unwrap_or(0);
-                        let tombstones = index.count_tombstones(folder).unwrap_or(0);
+                        show_totals(&index, folder, &status);
                         let mut sp = status.lock().unwrap();
-                        sp.files = after;
-                        sp.bytes = bytes;
-                        sp.tombstones = tombstones;
                         sp.event(format!(
                             "сверка с диском: убрано {} записей о несуществующих файлах",
                             human_count(st.deleted)
                         ));
                     }
+                }
+                Err(e @ syncapp_core::index::Error::Unreachable(_)) => {
+                    say_unreachable(&status, &e);
                 }
                 Err(e) => println!("  sweep         {e}"),
             }
@@ -1008,9 +1080,13 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 }
             }
             // A check, not a sync: one summary each way, nothing moved. Dialled
-            // straight rather than through `owed`, because the dialer election
-            // exists to stop two syncs colliding and this is neither long nor
-            // capable of colliding with anything.
+            // straight rather than through `owed`: the dialer election below
+            // only makes two syncs opened at once less likely, and a check
+            // would gain nothing from waiting six seconds for that. It *can*
+            // cross a sync the peer opens at the same instant — it did, every
+            // time the button was pressed on both machines — and what keeps
+            // the two apart is the hub, which names every conversation and
+            // runs crossing ones one after the other. See `Hub::admit`.
             if st.audit_requested {
                 st.audit_requested = false;
                 let scope = std::mem::take(&mut st.requested_scope);
@@ -1053,8 +1129,19 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                 }
                 st = status.lock().unwrap();
             }
+            if st.sync_requested && !syncapp_core::walk::folder_is_there(&root) {
+                st.sync_requested = false;
+                st.requested_scope.clear();
+                let text = format!(
+                    "папки {} сейчас нет на месте — синхронизировать нечего",
+                    root.display()
+                );
+                st.event(text.clone());
+                st.sync_failed = Some((crate::panel::now_unix(), text));
+            }
             if st.sync_requested {
                 st.sync_requested = false;
+                broke.clear();
                 // Handed over in the same breath it is taken, so the page never
                 // sees a moment where neither flag is set and reads it as done.
                 st.pending = true;
@@ -1081,11 +1168,15 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             // Only one side dials, decided by comparing ids - the same answer
             // on both machines, with no negotiation. Two peers dialling at the
             // same instant produce two conversations for one peer pair, and a
-            // hub keyed by peer feeds both into one session: two greetings, two
-            // interleaved reconciliations, and a state machine waiting for a
-            // reply the other side already gave in the other conversation.
-            // Measured live as both machines stuck in "waiting for an answer"
-            // while frames flowed freely.
+            // hub keyed by peer used to feed both into one session: two
+            // greetings, two interleaved reconciliations, and a state machine
+            // waiting for a reply the other side already gave in the other
+            // conversation. Measured live as both machines stuck in "waiting
+            // for an answer" while frames flowed freely.
+            //
+            // The hub now keeps two such conversations apart by name, so this
+            // is no longer what correctness rests on. It stays because it is
+            // cheaper: one reconciliation instead of two run back to back.
             //
             // The larger id still dials after a grace period, or a peer whose
             // partner has nothing to send would wait forever.
@@ -1128,6 +1219,16 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             Ok(_) => {}
             Err(e) => println!("  network       {e}"),
         }
+        for (peer, why) in hub.drain_failures() {
+            println!("  broke off     {}: {why}", peer.short());
+            let text = broke_off(&peer_label(&names, &peer), &why);
+            let mut st = status.lock().unwrap();
+            st.event(text.clone());
+            if verify_after.is_some() || verify_running {
+                st.sync_failed = Some((crate::panel::now_unix(), text));
+                broke.insert(peer);
+            }
+        }
 
         // 4a. The follow-up to a button sync: the check its "готово" used to
         // merely assert. Fired once the sync's sessions have all finished;
@@ -1142,7 +1243,7 @@ pub fn run(a: DaemonArgs) -> Result<()> {
             let mut fired = false;
             let mut unanswered = Vec::new();
             for id in paired.iter().filter(|p| addresses.contains_key(p)) {
-                if hub.is_active(id) {
+                if hub.is_active(id) || broke.contains(id) {
                     continue;
                 }
                 // A session that stalled deaf also leaves the hub idle, so
@@ -1502,6 +1603,10 @@ pub fn run(a: DaemonArgs) -> Result<()> {
                         files_sent: stats.files_sent,
                         deletions_applied: stats.deletions_applied,
                         conflicts: stats.conflicts,
+                        unsent: stats.unsent,
+                        unsent_files: stats.unsent_paths.clone(),
+                        blocked: stats.blocked,
+                        blocked_files: stats.blocked_paths.clone(),
                         locate: stats.locate.as_ref().map(|l| crate::panel::LocateView {
                             scope: l.scope.clone(),
                             at: located_at.get(id).copied().unwrap_or(0),
@@ -1612,24 +1717,80 @@ fn peer_label(names: &HashMap<PeerId, String>, id: &PeerId) -> String {
     }
 }
 
-/// The folder's `.syncignore`, reloaded at each use. The file is
-/// human-sized, so a fresh read costs less than any staleness bug: rules
-/// edited mid-flight take effect on the very next scan.
-fn folder_rules(root: &Path) -> Option<std::sync::Arc<syncapp_core::ignore_rules::IgnoreRules>> {
-    syncapp_core::ignore_rules::IgnoreRules::load(root).map(std::sync::Arc::new)
+/// What the panel says about a session that ended in an error.
+fn broke_off(peer: &str, why: &syncapp_core::session::Error) -> String {
+    use syncapp_core::session::Error;
+    match why {
+        Error::Index(syncapp_core::index::Error::Unreachable(what)) => {
+            format!("{peer}: синхронизация прервана — здесь сейчас не читается {what}")
+        }
+        Error::Peer(what) => {
+            format!("{peer}: синхронизация прервана той стороной — {what}")
+        }
+        other => format!("{peer}: синхронизация прервана — {other}"),
+    }
 }
 
-/// The incremental path: turn a dirty set into index updates, no walking. The
-/// work is the core's ([`syncapp_core::watcher::Changes::apply`]), where it is
-/// tested against real folders.
-fn apply_changes(
+/// How the panel's warning about a folder that cannot be read begins; the
+/// reason follows. Withdrawn by the first pass that succeeds.
+const UNREACHABLE_WARNING: &str = "папка или её .syncignore сейчас не читается";
+
+/// Says the folder is out of reach, once for as long as that lasts.
+fn say_unreachable(status: &Mutex<crate::panel::Status>, e: &syncapp_core::index::Error) {
+    let mut st = status.lock().unwrap();
+    if st
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(UNREACHABLE_WARNING))
+    {
+        return;
+    }
+    println!("  folder        {e}");
+    st.warnings.push(format!(
+        "{UNREACHABLE_WARNING} ({e}). Ничего не удаляю и не записываю, жду, пока вернётся"
+    ));
+}
+
+/// The whole folder against the index, under its current `.syncignore`. The
+/// file is human-sized and read afresh each time, so rules edited mid-flight
+/// take effect on the very next scan.
+fn full_scan(
     index: &Index,
     folder: FolderId,
     root: &Path,
     device: PeerId,
-    changes: syncapp_core::watcher::Changes,
-) -> Result<u64> {
-    changes
-        .apply(index, folder, root, device)
-        .map_err(|e| anyhow::anyhow!("applying changes: {e}"))
+) -> syncapp_core::index::Result<syncapp_core::scanner::ScanStats> {
+    let rules = syncapp_core::ignore_rules::IgnoreRules::try_load(root).map_err(|e| {
+        syncapp_core::index::Error::Unreachable(format!(
+            "{}: {e}",
+            syncapp_core::ignore_rules::IGNORE_FILE
+        ))
+    })?;
+    Scanner::new(index, folder)
+        .device(device)
+        .rules(rules.map(std::sync::Arc::new))
+        .scan_folder(root)
+}
+
+/// Puts the folder's size on the panel and returns the file count. Read before
+/// the panel is locked: a pass over the index is no time to keep a page waiting.
+fn show_totals(index: &Index, folder: FolderId, status: &Mutex<crate::panel::Status>) -> u64 {
+    let t = index.totals(folder).unwrap_or_default();
+    let mut st = status.lock().unwrap();
+    st.files = t.files;
+    st.bytes = t.bytes;
+    st.tombstones = t.tombstones;
+    t.files
+}
+
+/// Drops what the trash has kept long enough, or has no room for.
+fn sweep_trash(fs: &RealFs, root: &Path) {
+    if let Ok(st) = syncapp_core::safety::Trash::new(root).sweep(fs)
+        && st.expired + st.over_cap > 0
+    {
+        println!(
+            "  trash         {} expired entries removed",
+            st.expired + st.over_cap
+        );
+    }
 }
